@@ -1,0 +1,4505 @@
+// Hono 统一路由层
+
+import { Hono } from 'hono';
+import { MemoryCachedStorage } from './storage/cached';
+import type { Storage } from './storage/interface';
+import type { AppConfig, MacCMSSourceEntry, LiveSourceEntry, NameTransformConfig, EdgeProxyConfig, SearchQualityRunMode } from './core/types';
+import { KV_MERGED_CONFIG, KV_MERGED_CONFIG_FULL, KV_STARTUP_SITE_POOL, KV_MANUAL_SOURCES, KV_LAST_UPDATE, KV_LAST_UPDATE_ERROR, KV_MACCMS_SOURCES, KV_LIVE_SOURCES, KV_LIVE_MERGED_DATA, KV_LIVE_MERGED_TXT, KV_LIVE_MERGED_TXT_FALLBACK, KV_LIVE_MERGED_TXT_VERSION, KV_LIVE_RUNTIME_TXT, KV_LIVE_RUNTIME_TXT_VERSION, KV_LIVE_RUNTIME_EMPTY_AT, KV_BLACKLIST, LIVE_PROXY_TTL, IMG_PROXY_TTL, KV_NAME_TRANSFORM, KV_CRON_INTERVAL, DEFAULT_CRON_INTERVAL, KV_CRON_TIME, DEFAULT_CRON_TIME, isValidCronTime, normalizeCronTime, cronTimeFromSchedule, KV_SOURCE_HEALTH, KV_SPEED_TEST_ENABLED, KV_EDGE_PROXIES, KV_SEARCH_QUOTA_REPORT, KV_PARSE_HEALTH_REPORT, KV_AGG_LOGS, KV_BG_SETTINGS, KV_DEDUP_CONFIG, KV_LIVE_DISABLED, KV_LIVE_MERGE_MODE, KV_IGNORE_AGGREGATED_LIVES, KV_SMART_BASE_URL_ENABLED, KV_SITE_PROBE_DEPTH, KV_SITE_AUTO_CLEAN, KV_SITE_HEALTH_MAP, KV_CHANNEL_MERGED_TREE, KV_CHANNEL_RUNTIME_TREE, KV_CHANNEL_CANDIDATE_URLS, KV_LIVE_TEXT_PREFIX, KV_CREDENTIAL_DISTRIBUTION, KV_SEARCH_QUALITY_CANDIDATES, KV_LIVE_MERGE_REPORT, KV_LIVE_ATTACH_AUTH, KV_LIVE_OUTPUT_FINGERPRINT } from './core/config';
+import { getRequestBaseUrl, applyBaseUrlPlaceholder, assertHostAllowed } from './core/base-url';
+import { logger } from './core/logger';
+import { loadGroupOrder, saveGroupOrder } from './core/group-order';
+import { validateMacCMS } from './core/maccms';
+import { lookupJarUrl, isMd5Key, base64ToUint8Array, rewriteJarUrls, normalizeJarRequestKey, loadJarReadyKeys, markJarReady, getJarKeyForSite } from './core/jar-proxy';
+import { BASE_URL_PLACEHOLDER } from './core/config';
+import { lookupLiveSource, listLiveProxyEntries, listAllLiveProxyEntries, isLiveProxyEntryDistributable, recordLiveProxyValidation, removeLiveProxyEntry, updateLiveProxyManifest, parseLiveProxyManifest, KV_LIVE_PROXY_MANIFEST } from './core/live-source';
+import { loadLiveDistribution, saveLiveDistribution, toLiveDistributionPolicy } from './core/live-distribution-store';
+import { selectLiveDistribution } from './core/live-quality';
+import { computeLiveOutputFingerprint, rebuildLiveOutput } from './core/live-output';
+import { adminHtml } from './core/admin';
+import { dashboardHtml } from './core/dashboard';
+import { configEditorHtml } from './core/config-editor';
+import { siteFingerprint, loadBlacklist, saveBlacklist, saveRegexRule, deleteRegexRule, updateRegexRule, validateRegexRule, testRegexAgainstSites, applyBlacklist } from './core/blacklist';
+import { loadSearchQuota, saveSearchQuota, applySiteBucketLimits, normalizeSiteBucketLimits, classifySearchSource, selectSiteDistribution, SEARCH_SOURCE_CATEGORIES } from './core/search-quota';
+import {
+  loadQualityCandidates,
+  loadQualityPool,
+  loadQualitySchedule,
+  loadQualitySnapshot,
+  loadQualityStatus,
+  saveQualitySchedule,
+  updateQualityStatus,
+  excludedQualityKeys,
+  qualityPoolKeysFromPool,
+  distributableKeysFromPool,
+  qualityScoreForEntry,
+  DEFAULT_CLIENT_FALLBACK_LIMIT,
+  getQualityPoolHealth,
+} from './core/quality';
+import { loadClientDistribution, saveClientDistribution, findClientAuthCode, normalizeClientDistributionConfig, createClientAuthCode } from './core/client-auth-store';
+import { mergeSourcePins, reconcileSourcePins, type SourcePinScopes } from './core/source-pins';
+import { applyChannelSpeedToGroups, formatLiveGroupsAsTxt, filterLivesBySourceDetailed, parseLiveGroupsFromTxt } from './core/live-merger';
+import { containsBlockedLiveUrl, isBlockedLiveSource, isBlockedLiveUrl } from './core/live-policy';
+import { autoNameFromUrl, backupTypeMismatch, createSourceBackup, extractBackupItems, parseSourceList } from './core/source-list-parser';
+import type { TVBoxConfig, TVBoxSite, SearchQuotaConfig, SiteQualityGrade, TVBoxLive, ClientAuthCode, ClientDistributionConfig, LiveDistributionConfig, SourceDistributionMode, SourceSelectionMode, ChannelProbeTrigger, ChannelProbeEvaluationMode, ChannelProbeSchedule } from './core/types';
+import { mountChannelProbeRoutes } from './routes/channel-probe-admin';
+import { loadPublishedSpeedMap as loadChannelSpeedMap } from './core/live-speed-store';
+import { createLogViewerRouter } from './routes/log-viewer';
+import { createStaticAssetsRouter } from './routes/static-assets';
+import { clearDirtyMarker, getDirtyMarker, setDirtyMarker } from './core/dirty-marker';
+import { createSourceManagementRouter } from './routes/source-management';
+
+export interface AggregationTriggerResult {
+  started: boolean;
+  running: boolean;
+  completed: boolean;
+  skipped?: boolean;
+  timedOut?: boolean;
+  abandoned?: boolean;
+  runId?: string;
+  startedAt?: string;
+  phase?: string;
+  elapsedMs?: number;
+  message?: string;
+}
+
+export interface AggregationStatusResult extends AggregationTriggerResult {
+  lastResult?: AggregationTriggerResult | null;
+}
+
+export interface AppDeps {
+  storage: Storage;
+  config: AppConfig;
+  triggerRefresh: () => Promise<AggregationTriggerResult | void>;
+  triggerLivePrepare?: (options?: {
+    batchSize?: number;
+    timeoutMs?: number;
+    concurrency?: number;
+    forceNewRound?: boolean;
+    deferRebuild?: boolean;
+    rebuildOnly?: boolean;
+  }) => Promise<unknown>; // 仅 Cloudflare 入口启用直播正文分片准备
+  triggerQuality?: (mode: SearchQualityRunMode) => Promise<void>;   // Node/Docker 入口启用质量分级
+  onCronIntervalChange?: (intervalMinutes: number, time?: string) => void;
+  enableChannelProbe?: boolean; // 仅 Node/Docker 入口启用
+  triggerChannelProbe?: (
+    trigger?: ChannelProbeTrigger,
+    evaluationMode?: ChannelProbeEvaluationMode,
+  ) => Promise<void>;
+  onChannelProbeScheduleChange?: (schedule: ChannelProbeSchedule) => void;
+  getChannelProbeInitialTime?: () => string;
+  enableBuilder?: boolean;      // 仅 Node/Docker 入口启用（配置构建器）
+  isSyncing?: () => boolean;
+  aggregationStatus?: () => AggregationStatusResult | Promise<AggregationStatusResult>;
+}
+
+const ALIST_PROXY_MAX_BYTES = 2 * 1024 * 1024;
+const ALIST_PROXY_TIMEOUT_MS = 8000;
+const ALIST_PROXY_MAX_REDIRECTS = 5;
+
+type PinnedScopes = SourcePinScopes;
+
+function isPrivateOrLocalHostname(hostname: string): boolean {
+  const host = hostname.trim().toLowerCase().replace(/^\[|\]$/g, '');
+  if (!host) return true;
+  if (host === 'localhost' || host.endsWith('.localhost') || host.endsWith('.local')) return true;
+  if (host === '::1' || host === '0:0:0:0:0:0:0:1') return true;
+
+  const ipv4 = host.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+  if (ipv4) {
+    const octets = ipv4.slice(1).map((part) => Number(part));
+    if (octets.some((part) => !Number.isInteger(part) || part < 0 || part > 255)) return true;
+    const [a, b] = octets;
+    return (
+      a === 0 || a === 10 || a === 127 ||
+      (a === 100 && b >= 64 && b <= 127) ||
+      (a === 169 && b === 254) ||
+      (a === 172 && b >= 16 && b <= 31) ||
+      (a === 192 && b === 168) ||
+      (a === 192 && b === 0) ||
+      (a === 198 && (b === 18 || b === 19)) ||
+      a >= 224
+    );
+  }
+
+  if (host.includes(':')) {
+    return (
+      host === '::' ||
+      host.startsWith('fe8') || host.startsWith('fe9') || host.startsWith('fea') || host.startsWith('feb') ||
+      host.startsWith('fc') || host.startsWith('fd') || host.startsWith('ff')
+    );
+  }
+  return false;
+}
+
+function validatePublicHttpUrl(raw: string): URL | null {
+  try {
+    const url = new URL(raw);
+    if (url.protocol !== 'http:' && url.protocol !== 'https:') return null;
+    if (!url.hostname || url.username || url.password) return null;
+    if (isPrivateOrLocalHostname(url.hostname)) return null;
+    return url;
+  } catch {
+    return null;
+  }
+}
+
+async function fetchAListJson(rawUrl: string): Promise<Record<string, any>> {
+  let current = validatePublicHttpUrl(rawUrl);
+  if (!current) throw new Error('invalid_url');
+
+  for (let redirects = 0; redirects <= ALIST_PROXY_MAX_REDIRECTS; redirects++) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), ALIST_PROXY_TIMEOUT_MS);
+    let response: Response;
+    try {
+      response = await fetch(current.toString(), {
+        method: 'GET',
+        redirect: 'manual',
+        signal: controller.signal,
+        headers: { 'User-Agent': 'TVBox-AList-Proxy/1.0' },
+      });
+    } finally {
+      clearTimeout(timer);
+    }
+
+    if (response.status >= 300 && response.status < 400) {
+      const location = response.headers.get('location');
+      if (!location || redirects === ALIST_PROXY_MAX_REDIRECTS) throw new Error('invalid_redirect');
+      current = validatePublicHttpUrl(new URL(location, current).toString());
+      if (!current) throw new Error('invalid_redirect');
+      continue;
+    }
+    if (!response.ok) throw new Error('upstream_' + response.status);
+
+    const contentLength = Number(response.headers.get('content-length') || '0');
+    if (contentLength > ALIST_PROXY_MAX_BYTES) throw new Error('too_large');
+    const text = await response.text();
+    if (new TextEncoder().encode(text).byteLength > ALIST_PROXY_MAX_BYTES) throw new Error('too_large');
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(text);
+    } catch {
+      throw new Error('invalid_json');
+    }
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('invalid_json');
+    return parsed as Record<string, any>;
+  }
+  throw new Error('too_many_redirects');
+}
+
+function macCMSKeyFromUrl(url: string, used: Set<string>): string {
+  let base = autoNameFromUrl(url).toLowerCase().replace(/[^a-z0-9_-]+/g, '-').replace(/^-+|-+$/g, '');
+  if (!base || /^\d+$/.test(base)) base = 'maccms';
+  let key = base;
+  let suffix = 1;
+  while (used.has(key)) {
+    suffix++;
+    key = `${base}-${suffix}`;
+  }
+  used.add(key);
+  return key;
+}
+
+function normalizeImportedMacCMS(parsed: unknown): MacCMSSourceEntry[] {
+  const rawItems = Array.isArray(parsed)
+    ? parsed
+    : (parsed && typeof parsed === 'object' && Array.isArray((parsed as { items?: unknown }).items)
+      ? (parsed as { items: unknown[] }).items
+      : []);
+  const result: MacCMSSourceEntry[] = [];
+  const usedKeys = new Set<string>();
+  for (const item of rawItems) {
+    if (!item || typeof item !== 'object') continue;
+    const record = item as Record<string, unknown>;
+    const api = typeof record.api === 'string' ? record.api.trim() : '';
+    if (!api) continue;
+    try {
+      const parsedUrl = new URL(api);
+      if (parsedUrl.protocol !== 'http:' && parsedUrl.protocol !== 'https:') continue;
+    } catch {
+      continue;
+    }
+    const name = typeof record.name === 'string' && record.name.trim() ? record.name.trim() : autoNameFromUrl(api);
+    const key = typeof record.key === 'string' && record.key.trim() ? record.key.trim() : macCMSKeyFromUrl(api, usedKeys);
+    if (usedKeys.has(key)) continue;
+    usedKeys.add(key);
+    const entry: MacCMSSourceEntry = { key, name, api };
+    if (typeof record.disabled === 'boolean') entry.disabled = record.disabled;
+    result.push(entry);
+  }
+  return result;
+}
+
+function normalizeImportedLives(parsed: unknown): LiveSourceEntry[] {
+  const root = parsed as { lives?: unknown } | null;
+  const rawLives = Array.isArray(parsed)
+    ? parsed
+    : root && typeof root === 'object' && Array.isArray(root.lives)
+      ? root.lives
+      : [];
+
+  const result: LiveSourceEntry[] = [];
+  for (const item of rawLives) {
+    if (!item || typeof item !== 'object') continue;
+    const record = item as Record<string, unknown>;
+    const rawUrl = typeof record.url === 'string'
+      ? record.url
+      : typeof record.api === 'string'
+        ? record.api
+        : '';
+    const url = rawUrl.trim();
+    if (!url) continue;
+
+    try {
+      const parsedUrl = new URL(url);
+      if (parsedUrl.protocol !== 'http:' && parsedUrl.protocol !== 'https:') continue;
+    } catch {
+      continue;
+    }
+
+    const entry: LiveSourceEntry = {
+      name: typeof record.name === 'string' && record.name.trim()
+        ? record.name.trim()
+        : autoNameFromUrl(url),
+      url,
+    };
+    if (typeof record.disabled === 'boolean') entry.disabled = record.disabled;
+    if (isBlockedLiveSource(entry)) continue;
+    result.push(entry);
+  }
+  return result;
+}
+
+function filterBlockedLiveEntries(lives: TVBoxLive[]): TVBoxLive[] {
+  const result: TVBoxLive[] = [];
+  for (const live of lives) {
+    if (Array.isArray(live.channels)) {
+      const channels = live.channels
+        .map((channel) => ({
+          ...channel,
+          urls: channel.urls.filter((url) => !isBlockedLiveUrl(url)),
+        }))
+        .filter((channel) => channel.urls.length > 0);
+      if (channels.length > 0) result.push({ ...live, channels });
+      continue;
+    }
+
+    const url = live.url || live.api || '';
+    if (!isBlockedLiveSource({ name: live.name, url })) result.push(live);
+  }
+  return result;
+}
+
+export function createApp(deps: AppDeps): Hono {
+  const app = new Hono();
+
+  const rawStorage = deps.storage;
+  const storage = new MemoryCachedStorage(rawStorage);
+
+  const origTriggerRefresh = deps.triggerRefresh;
+  deps.triggerRefresh = async () => {
+    const result = await origTriggerRefresh();
+    storage.clear();
+    return result ?? {
+      started: true,
+      running: false,
+      completed: true,
+      message: 'Refresh completed',
+    };
+  };
+
+  const { config } = deps;
+
+  // 同一 Worker 实例内合并直播刷新，避免并发请求重复下载同一批直播源。
+
+
+  async function markOutputDirty(): Promise<void> {
+    await setDirtyMarker(storage);
+    // 旧运行输出与负缓存必须先失效，避免新策略/新清单被旧快速路径遮蔽。
+    await storage.put(KV_LIVE_RUNTIME_EMPTY_AT, '');
+    await storage.put(KV_LIVE_OUTPUT_FINGERPRINT, '');
+    storage.clear();
+  }
+
+  /**
+   * 统一重建下发输出。所有会改变直播质量池或下发池的管理操作
+   * 都必须走这里，避免只标脏却继续返回旧指纹/TXT。
+   */
+  async function rebuildLiveOutputSafe(reason: string): Promise<{ ok: boolean; error?: string }> {
+    try {
+      await rebuildLiveOutput(storage, { reason });
+      return { ok: true };
+    } catch (error) {
+      logger.errorFields('routes', 'live-output-rebuild-failed', {
+        reason,
+        message: error instanceof Error ? error.message : String(error),
+      });
+      return { ok: false, error: error instanceof Error ? error.message : String(error) };
+    }
+  }
+
+  // ─── 客户端鉴权与源分发上下文 ─────────────────────────
+  //
+  // 根链接仅在 requireAuth=false 时可用；强制鉴权后必须使用
+  // /auth/<code>/...。鉴权码决定下发给该客户端的源集合，不包含任何网盘凭证。
+  interface ClientAuthContext {
+    distribution: ClientDistributionConfig;
+    authCode?: ClientAuthCode;
+    effectiveBaseUrl: string;
+    rootBaseUrl: string;
+    authPrefix: string;
+  }
+
+  interface ClientAuthFailure {
+    status: number;
+    message: string;
+    code: string;
+  }
+
+  const AUTH_PATH_RE = /^\/auth\/([^/]+)(\/.*)?$/;
+
+  async function resolveOrRejectClientContext(
+    c: any,
+    rootBaseUrl: string,
+  ): Promise<{ context?: ClientAuthContext; response?: Response }> {
+    const resolved = await resolveClientAuthContext(c, rootBaseUrl);
+    if (resolved.failure) {
+      return { response: clientAuthFailureResponse(c, resolved.failure) };
+    }
+    return { context: resolved.context! };
+  }
+
+  function applyAuthPrefixToProxyUrl(value: string, context: ClientAuthContext): string {
+    if (!value || !context.authPrefix) return value;
+    const prefix = context.authPrefix.replace(/\/+$/, '');
+    const root = context.rootBaseUrl.replace(/\/+$/, '');
+
+    try {
+      const parsed = new URL(value);
+      if (parsed.origin !== new URL(root).origin) return value;
+      if (parsed.pathname === '/api/bg-settings') return value;
+      if (/^\/auth\/[^/]+\//.test(parsed.pathname)) return value;
+      if (!/^\/(?:jar\/|live(?:s)?(?:\/|$)|live\.json$|api\/|reader-proxy$)/.test(parsed.pathname)) return value;
+      parsed.pathname = `${prefix}${parsed.pathname}`;
+      return parsed.toString();
+    } catch {
+      const relativePath = value.split(/[?#]/, 1)[0];
+      if (relativePath === '/api/bg-settings') return value;
+      if (/^\/auth\/[^/]+\//.test(value)) return value;
+      if (!/^\/(?:jar\/|live(?:s)?(?:\/|$)|live\.json$|api\/|reader-proxy$)/.test(relativePath)) return value;
+      return `${prefix}${value}`;
+    }
+  }
+
+  function applyAuthPrefixToConfigNode(node: any, context: ClientAuthContext, key = ''): any {
+    if (typeof node === 'string') {
+      const normalizedKey = key.toLowerCase();
+      if ((normalizedKey === 'ext' || normalizedKey === 'extend') && node.trim().startsWith('{')) {
+        try {
+          const parsed = JSON.parse(node);
+          if (parsed && typeof parsed === 'object') {
+            return JSON.stringify(applyAuthPrefixToConfigNode(parsed, context, normalizedKey));
+          }
+        } catch { /* Keep non-JSON ext untouched. */ }
+      }
+      const resourceKey = /^(?:api|url|jar|spider|lives?|parses?|urls?)$/.test(normalizedKey);
+      if (!resourceKey) return node;
+      return applyAuthPrefixToProxyUrl(node, context);
+    }
+    if (Array.isArray(node)) return node.map((item) => applyAuthPrefixToConfigNode(item, context, key));
+    if (!node || typeof node !== 'object') return node;
+    const next: Record<string, any> = {};
+    for (const [childKey, childValue] of Object.entries(node)) {
+      next[childKey] = applyAuthPrefixToConfigNode(childValue, context, childKey);
+    }
+    return next;
+  }
+
+  function applyAuthPrefixToProxyUrls(raw: string, context: ClientAuthContext): string {
+    if (!raw || !context.authPrefix) return raw;
+    try {
+      return JSON.stringify(applyAuthPrefixToConfigNode(JSON.parse(raw), context));
+    } catch {
+      const prefix = context.authPrefix.replace(/\/+$/, '');
+      const root = context.rootBaseUrl.replace(/\/+$/, '');
+      const escapedRoot = root.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      return raw.replace(new RegExp(String.raw`(^|[?"'\s([=,:])${escapedRoot}(/jar/|/lives?(?:/[^?"'\s]*)?|/live\.json|/api/[^?"'\s]*)`, 'g'),
+        (_m, lead: string, path: string) => `${lead}${root}${prefix}${path}`)
+        .replace(/(["'])(\/(?:jar\/|lives?(?:\/|\b)|live\.json|api\/)[^"']*)\1/g,
+          (_m, quote: string, path: string) => `${quote}${prefix}${path}${quote}`);
+    }
+  }
+
+  async function resolveClientAuthContext(
+    c: import('hono').Context,
+    rootBaseUrl: string,
+  ): Promise<{ context?: ClientAuthContext; failure?: ClientAuthFailure }> {
+    const distribution = await loadClientDistribution(storage);
+    const path = c.req.path;
+    const match = AUTH_PATH_RE.exec(path);
+
+    if (!match) {
+      if (distribution.requireAuth) {
+        return {
+          failure: {
+            status: 401,
+            code: 'auth_required',
+            message: 'Authentication required. Use a /auth/<code>/ link or enable it in the admin console.',
+          },
+        };
+      }
+      return {
+        context: {
+          distribution,
+          effectiveBaseUrl: rootBaseUrl.replace(/\/+$/, ''),
+          rootBaseUrl: rootBaseUrl.replace(/\/+$/, ''),
+          authPrefix: '',
+        },
+      };
+    }
+
+    const rawCode = match[1];
+    let authCodeValue = rawCode;
+    try {
+      authCodeValue = decodeURIComponent(rawCode);
+    } catch {
+      return { failure: { status: 401, code: 'invalid_code', message: 'Invalid authentication code.' } };
+    }
+    if (!authCodeValue || authCodeValue.includes('/')) {
+      return { failure: { status: 401, code: 'invalid_code', message: 'Invalid authentication code.' } };
+    }
+    const authCode = findClientAuthCode(distribution, authCodeValue);
+    if (!authCode) {
+      return {
+        failure: {
+          status: 403,
+          code: 'forbidden',
+          message: 'Invalid or disabled authentication code.',
+        },
+      };
+    }
+
+    const authPrefix = `/auth/${encodeURIComponent(authCode.code)}`;
+    const base = rootBaseUrl.replace(/\/+$/, '');
+    return {
+      context: {
+        distribution,
+        authCode,
+        effectiveBaseUrl: `${base}${authPrefix}`,
+        rootBaseUrl: base,
+        authPrefix,
+      },
+    };
+  }
+
+  function clientAuthFailureResponse(c: any, failure: ClientAuthFailure): Response {
+    return c.json({ error: failure.message, code: failure.code }, failure.status);
+  }
+
+  /**
+   * 按当前鉴权码裁剪站点。根链接只做基础启动裁剪，不额外按鉴权码筛选；
+   * 鉴权链接在启动裁剪之后再按鉴权码的等级、类型、数量和置顶规则裁剪。
+   */
+  async function loadFullCandidateSites(): Promise<TVBoxSite[]> {
+    try {
+      const raw = await storage.get(KV_MERGED_CONFIG_FULL);
+      if (!raw) return [];
+      const parsed = JSON.parse(raw) as TVBoxConfig;
+      return Array.isArray(parsed.sites) ? parsed.sites : [];
+    } catch {
+      return [];
+    }
+  }
+
+  async function loadStoredFinalSiteKeys(): Promise<Set<string>> {
+    const keys = new Set<string>();
+    try {
+      const raw = await storage.get(KV_MERGED_CONFIG);
+      if (!raw) return keys;
+      const parsed = JSON.parse(raw) as TVBoxConfig;
+      for (const site of parsed.sites || []) {
+        if (site && typeof site.key === 'string') keys.add(site.key);
+      }
+    } catch {
+      // A missing/corrupt final config means we cannot trust anything; the
+      // caller then re-checks every restored candidate against the blacklist.
+    }
+    return keys;
+  }
+
+  function mergeSiteObjects(primary: TVBoxSite[], fallback: TVBoxSite[]): TVBoxSite[] {
+    const merged = new Map<string, TVBoxSite>();
+    // Full snapshot first; the current/final config is newer and must win.
+    for (const site of fallback) {
+      if (site && typeof site.key === 'string') merged.set(site.key, site);
+    }
+    for (const site of primary) {
+      if (site && typeof site.key === 'string') merged.set(site.key, site);
+    }
+    return [...merged.values()];
+  }
+
+  async function applySourceDistribution(raw: string, context: ClientAuthContext): Promise<string> {
+    if (!raw) return raw;
+    let parsed: TVBoxConfig;
+    try {
+      parsed = JSON.parse(raw) as TVBoxConfig;
+    } catch {
+      return raw;
+    }
+    if (!Array.isArray(parsed.sites)) return raw;
+
+    // 根链接与鉴权码使用同一套质量池和分发规则。
+    // “全部”表示质量池中所有符合条件的去重源，不是隐式只取少量后备源。
+    const quota = await loadSearchQuota(storage);
+    const blockedKeys = new Set(quota.blockedKeys || []);
+    const effectivePins = mergeSourcePins(quota, context.authCode || {});
+    // 根链接置顶对所有鉴权码生效，鉴权码自己的置顶继续追加；
+    // 其余鉴权策略仍独立覆盖根策略。
+    const policy = context.authCode
+      ? { ...context.authCode, ...effectivePins }
+      : {
+          sourceMode: 'all' as SourceDistributionMode,
+          selectionMode: (quota.selectionMode || 'simple') as SourceSelectionMode,
+          maxSites: quota.maxSites ?? -1,
+          bucketLimits: quota.bucketLimits,
+          selectedKeys: [] as string[],
+          ...effectivePins,
+        };
+    const mode: SourceDistributionMode = policy.sourceMode || 'all';
+    const selectionMode: SourceSelectionMode = policy.selectionMode === 'category' ? 'category' : 'simple';
+    // 简单选择独立于历史分类限制，避免旧配置与总数量策略叠加。
+    const effectiveBucketLimits = selectionMode === 'category' ? policy.bucketLimits : undefined;
+    // The final merged config may have been truncated by an old pool policy.
+    // Restore objects from the pre-quota snapshot, then let the current config
+    // override duplicate keys with newer upstream fields.
+    const fullCandidateSites = await loadFullCandidateSites();
+    let sites = mergeSiteObjects(parsed.sites, fullCandidateSites);
+    // Only the persisted final config is guaranteed to have passed the
+    // blacklist. `parsed.sites` has already been merged with the full snapshot
+    // by the startup builder, so trusting it would let a previously blocked
+    // source slip back in. Re-check only the keys that are NOT present in the
+    // stored final config, instead of hashing every served site.
+    const trustedKeys = await loadStoredFinalSiteKeys();
+    const restoredKeys = new Set(
+      sites.filter((site) => !trustedKeys.has(site.key)).map((site) => site.key),
+    );
+    const sourceBlacklist = await loadBlacklist(storage);
+    const hasFingerprintBlacklist = sourceBlacklist.sites.length > 0;
+    const activeRegexRules = sourceBlacklist.regexRules.filter((rule) => rule.enabled);
+    if (restoredKeys.size > 0 && (hasFingerprintBlacklist || activeRegexRules.length > 0)) {
+      const blacklistedFingerprints = new Set(sourceBlacklist.sites);
+      const overrideSet = new Set(sourceBlacklist.regexBlockOverrides);
+      const restored = sites.filter((site) => restoredKeys.has(site.key));
+      sites = sites.filter((site) => !restoredKeys.has(site.key));
+      for (const site of restored) {
+        if (hasFingerprintBlacklist && blacklistedFingerprints.has(await siteFingerprint(site))) continue;
+        if (overrideSet.has(site.name || '')) {
+          sites.push(site);
+          continue;
+        }
+        let blockedByRegex = false;
+        for (const rule of activeRegexRules) {
+          try {
+            const re = new RegExp(rule.pattern, 'i');
+            const value = String((site as unknown as Record<string, unknown>)[rule.field] || '');
+            if (re.test(value)) {
+              blockedByRegex = true;
+              break;
+            }
+          } catch {
+            // Ignore malformed historical regex rules at serving time.
+          }
+        }
+        if (!blockedByRegex) sites.push(site);
+      }
+    }
+    // 管理端屏蔽是全局硬门禁，必须对根链接和每个鉴权码同时生效。
+    // 候选快照可能恢复当前最终配置中已移除的源，因此要在恢复后再次过滤。
+    if (blockedKeys.size > 0) {
+      sites = sites.filter((site) => !blockedKeys.has(site.key));
+    }
+    const searchableKeys = new Set(
+      sites.filter((site) => site.searchable === 1).map((site) => site.key),
+    );
+
+    // 根链接、鉴权码都从同一个已排序质量池开始。分类
+    // and count limits are applied after this ordering, so a per-category N
+    // means that category's own top N rather than whichever entries happened
+    // to occur first in the merged config.
+    const qualityPool = await loadQualityPool(storage).catch(() => null);
+    const qualityHealth = getQualityPoolHealth(qualityPool);
+    // An expired pool is historical evidence, not an authoritative ranking.
+    // If no usable snapshot exists, the caller below falls back to the complete
+    // deduplicated candidate set; it must not silently reintroduce a small cap.
+    const effectiveQualityPool = qualityHealth.state === 'fresh' || qualityHealth.state === 'stale'
+      ? qualityPool
+      : null;
+    const qualityEntries = new Map((effectiveQualityPool?.entries || []).map((entry) => [entry.key, entry]));
+    // The persisted pool is already normalized and deterministically sorted.
+    // Reuse that order so aggregation, admin previews and client distribution
+    // cannot disagree because they recomputed a slightly different score.
+    const qualityOrder = new Map<string, number>();
+    (effectiveQualityPool?.entries || []).forEach((entry, index) => {
+      if (!qualityOrder.has(entry.key)) qualityOrder.set(entry.key, index);
+    });
+    // 可搜索 JAR 由客户端执行，服务端无法直接验活。默认保留质量池中全部
+    // untestable 候选；只有明确配置 0/N/-1 时才关闭、限制或全选该类。
+    const hasUntestableLimit = effectiveBucketLimits?.quality?.untestable !== undefined;
+    const maxUntestable = hasUntestableLimit
+      ? effectiveBucketLimits!.quality!.untestable!
+      : DEFAULT_CLIENT_FALLBACK_LIMIT;
+    const allowUntestable = maxUntestable !== 0;
+    const distributableKeys = distributableKeysFromPool(effectiveQualityPool, {
+      includeUntestable: allowUntestable,
+      maxUntestable,
+      eligibleKeys: searchableKeys,
+    });
+    const qualityHasEntries = qualityEntries.size > 0;
+    let provisionalKeys = new Set<string>();
+    // During first boot (or after a failed quality run), keep the complete
+    // deduplicated searchable candidate set. It is not yet quality-ranked,
+    // but a full selection must not silently become a small provisional pool.
+    if (!qualityHasEntries) {
+      // 质量池不可用时不以“小型临时池”暗中截断全选策略；所有去重的
+      // searchable 候选都保留，排序退回聚合顺序，待质量任务恢复后再排序。
+      provisionalKeys = new Set(sites.filter((site) => site.searchable === 1).map((site) => site.key));
+    }
+    const isSearchableAllowed = (site: TVBoxSite): boolean => {
+      if (site.searchable !== 1) return true;
+      if (!qualityHasEntries) return true;
+      return distributableKeys.has(site.key);
+    };
+    sites = sites.filter(isSearchableAllowed);
+
+    if (mode === 'search') {
+      sites = sites.filter((site) => site.searchable === 1);
+    } else if (mode === 'selected') {
+      const selectedSearchableKeys = qualityHasEntries ? distributableKeys : provisionalKeys;
+      sites = sites.filter((site) => site.searchable !== 1 || selectedSearchableKeys.has(site.key));
+    } else if (mode === 'custom') {
+      const selectedKeys = new Set(policy.selectedKeys || []);
+      sites = sites.filter((site) => selectedKeys.has(site.key));
+    }
+
+    if (qualityEntries.size > 0) {
+      sites = sites.slice().sort((a, b) => {
+        const aOrder = qualityOrder.get(a.key);
+        const bOrder = qualityOrder.get(b.key);
+        if (aOrder !== undefined || bOrder !== undefined) {
+          if (aOrder === undefined) return 1;
+          if (bOrder === undefined) return -1;
+          if (aOrder !== bOrder) return aOrder - bOrder;
+        }
+        const aEntry = qualityEntries.get(a.key);
+        const bEntry = qualityEntries.get(b.key);
+        const aScore = aEntry ? qualityScoreForEntry(aEntry) : -1;
+        const bScore = bEntry ? qualityScoreForEntry(bEntry) : -1;
+        if (aScore !== bScore) return bScore - aScore;
+        return a.key.localeCompare(b.key);
+      });
+    }
+
+    // 所有硬门禁完成后统一按置顶顺序选择：总榜置顶优先，其次分类置顶，
+    // 随后按质量池排序；简单和分类选择模式使用同一套排序。
+    // 类型分桶覆盖可搜索源和不可搜索 JAR/扩展，置顶不能绕过屏蔽、
+    // 质量池、sourceMode 或数量限制。
+    sites = selectSiteDistribution(
+      sites,
+      {
+        selectionMode,
+        maxSites: policy.maxSites ?? -1,
+        bucketLimits: effectiveBucketLimits,
+        pinnedKeys: policy.pinnedKeys || [],
+        categoryPinnedKeys: policy.categoryPinnedKeys || [],
+        enforceTypeOnNonSearchable: true,
+      },
+      (site) => qualityEntries.get(site.key)?.grade || 'untestable',
+    );
+
+    const seenSiteKeys = new Set<string>();
+    parsed.sites = sites.filter((site) => {
+      if (seenSiteKeys.has(site.key)) return false;
+      seenSiteKeys.add(site.key);
+      return true;
+    });
+    // TVBox 的 type=3 + csp_* 通常依赖全局 spider。当前项目无法安全地从整包
+    // JAR 中剥离未选类，因此 JAR 配额只精确控制 type=3 站点列表：
+    // 仍有 type=3 时保留原全局 spider 以兼容客户端；全部移除时才删除它，
+    // 避免客户端下载和初始化未使用的整包插件。
+    if (!parsed.sites.some((site) => site.type === 3)) {
+      delete parsed.spider;
+    }
+    return JSON.stringify(parsed);
+  }
+
+  async function applyClientContextToConfigBody(raw: string, context: ClientAuthContext): Promise<string> {
+    let body = applyBaseUrlPlaceholder(raw, context.rootBaseUrl);
+    body = await applySourceDistribution(body, context);
+    return applyAuthPrefixToProxyUrls(body, context);
+  }
+  // ─── 本地字体（仅 Node 侧）──────────────────────────────
+  if (!config.workerBaseUrl) {
+    app.route('/', createStaticAssetsRouter());
+  }
+
+  app.route('/', createLogViewerRouter(config));
+
+  // ─── 版本信息 ──────────────────────────────────────────
+  app.get('/version', (c) => {
+    const { APP_VERSION, APP_COMMIT } = require('./core/version');
+    return c.json({ version: APP_VERSION, commit: APP_COMMIT });
+  });
+
+  // ─── 占位符替换辅助 ────────────────────────────────────
+  async function resolveBaseUrl(c: import('hono').Context): Promise<string | Response> {
+    const smartEnabled = (await storage.get(KV_SMART_BASE_URL_ENABLED)) === 'true';
+    const dmzEnabled = process.env.DMZ === '0';
+    const fallback = (config.localBaseUrl || '').replace(/\/$/, '');
+
+    if (config.workerBaseUrl) {
+      return config.workerBaseUrl.replace(/\/$/, '');
+    } else if (smartEnabled) {
+      const baseUrl = getRequestBaseUrl(c, fallback);
+      if (!assertHostAllowed(baseUrl, fallback, dmzEnabled)) {
+        logger.security('host-blocked', { host: baseUrl, fallback });
+        return c.json({ error: 'Non-LAN access denied. Set DMZ=0 to allow.' }, 403);
+      }
+      return baseUrl;
+    }
+    return fallback;
+  }
+
+  type LiveOutputMode = 'separated' | 'merged';
+
+  /**
+   * 直播输出模式是严格二选一的唯一事实来源：
+   * - separated：按源分组，CF 下发给多个 /live/<key> 入口；
+   * - merged：同名频道去重合并，主配置只允许一个 /live 入口。
+   *
+   * 任何配置请求都不得同时返回两种形态，避免客户端重复加载直播。
+   */
+  async function loadLiveOutputMode(): Promise<LiveOutputMode> {
+    return (await storage.get(KV_LIVE_MERGE_MODE)) === 'merged' ? 'merged' : 'separated';
+  }
+
+  /**
+   * 从已验证的直播代理清单构建 FongMi 分离入口。
+   * CF 与 Node/Render 共用同一质量池与分类策略；调用方可传入
+   * 当前请求的真实根地址，未传时使用部署基址或占位符。
+   */
+  async function getSeparatedLives(baseUrlOverride?: string): Promise<TVBoxLive[]> {
+    const distribution = await loadLiveDistribution(storage);
+    const entries = selectLiveDistribution(
+      (await listAllLiveProxyEntries(storage)).filter(isLiveProxyEntryDistributable),
+      toLiveDistributionPolicy(distribution),
+    );
+    const baseUrl = (
+      baseUrlOverride
+      || config.workerBaseUrl
+      || BASE_URL_PLACEHOLDER
+    ).replace(/\/$/, '');
+    return entries.map((entry) => ({
+      name: entry.name || '直播源',
+      type: 0,
+      url: `${baseUrl}/live/${entry.key}`,
+    }));
+  }
+
+  /**
+   * 判断某一次主配置请求是否应附带直播源。
+   * 独立 /live、/lives 链接不受该开关影响，始终按同一质量池与策略输出。
+   */
+  async function loadLiveAttachOverrides(): Promise<Record<string, boolean>> {
+    try {
+      const raw = await storage.get(KV_LIVE_ATTACH_AUTH);
+      if (!raw) return {};
+      const parsed = JSON.parse(raw);
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+      const overrides: Record<string, boolean> = {};
+      for (const [key, value] of Object.entries(parsed)) {
+        if (typeof value === 'boolean') overrides[key] = value;
+      }
+      return overrides;
+    } catch {
+      return {};
+    }
+  }
+
+  async function shouldAttachLives(
+    distribution: LiveDistributionConfig,
+    authCode?: ClientAuthCode,
+  ): Promise<boolean> {
+    if (!authCode) return distribution.attachToRoot;
+    // 鉴权码自身的显式选择优先于历史兼容覆盖值；旧覆盖值只用于迁移前
+    // 已经保存过、但尚未写入 attachLives 的鉴权码。
+    if (authCode.attachLives !== undefined) return authCode.attachLives;
+    const overrides = await loadLiveAttachOverrides();
+    if (Object.prototype.hasOwnProperty.call(overrides, authCode.code)) {
+      return overrides[authCode.code];
+    }
+    return distribution.attachToAuth;
+  }
+
+  function isSeparatedLivePointer(url: string): boolean {
+    return /^\/lives?\/[^/?#]+/.test(url);
+  }
+
+  function replaceMainConfigLives(parsed: TVBoxConfig, lives: TVBoxLive[]): void {
+    // 清除所有旧模式守卫，确保同一份配置不会同时携带合并 /live 与
+    // 分离 /live/<key>。这里只替换主配置的 lives 字段，独立直播链接不受影响。
+    parsed.lives = lives;
+  }
+
+  /**
+   * 合并模式是否已有可安全下发的输出。这里只做只读就绪检查，
+   * 不在配置请求路径触发回源或重建，避免应用端启动被阻塞。
+   */
+  async function hasUsableMergedLiveOutput(
+    distribution: LiveDistributionConfig,
+  ): Promise<boolean> {
+    const liveMergeMode = (await storage.get(KV_LIVE_MERGE_MODE)) === 'merged' ? 'merged' : 'separated';
+    if (liveMergeMode !== 'merged') return false;
+    const expectedFingerprint = await computeLiveOutputFingerprint(storage, toLiveDistributionPolicy(distribution));
+    const cacheFingerprint = await storage.get(KV_LIVE_OUTPUT_FINGERPRINT);
+    const prebuiltVersion = await storage.get(KV_LIVE_MERGED_TXT_VERSION);
+    const runtimeVersion = await storage.get(KV_LIVE_RUNTIME_TXT_VERSION);
+    const expectedVersion = `${liveMergeMode}:${expectedFingerprint}`;
+    const freshCache = cacheFingerprint === expectedFingerprint
+      && prebuiltVersion === expectedVersion
+      && runtimeVersion === expectedVersion;
+    if (!freshCache) return false;
+    const prebuiltTxt = await storage.get(KV_LIVE_MERGED_TXT);
+    if (prebuiltTxt && prebuiltTxt.trim()
+      && prebuiltTxt !== KV_LIVE_MERGED_TXT_FALLBACK
+      && prebuiltTxt.includes('#genre#')
+      && !containsBlockedLiveUrl(prebuiltTxt)) {
+      return true;
+    }
+    const runtimeTxt = await storage.get(KV_LIVE_RUNTIME_TXT);
+    return Boolean(runtimeTxt && runtimeTxt.trim()
+      && runtimeTxt.includes('#genre#')
+      && !containsBlockedLiveUrl(runtimeTxt));
+  }
+
+  /**
+   * 依当前模式生成主配置应携带的直播入口。
+   * CF separated 输出多个 /live/<key>；merged 与 Node/Render 都只输出一个 /live。
+   */
+  async function resolveModeAwareLives(parsed: TVBoxConfig): Promise<TVBoxLive[]> {
+    const mode = await loadLiveOutputMode();
+    const baseUrl = config.workerBaseUrl
+      ? config.workerBaseUrl.replace(/\/$/, '')
+      : BASE_URL_PLACEHOLDER;
+
+    if (mode === 'separated') {
+      return getSeparatedLives(baseUrl);
+    }
+
+    // 合并模式只有输出已经通过当前策略指纹校验时才下发聚合入口；
+    // 否则宁可暂不附带，也不能让 App 解析空文本或旧模式产物。
+    const distribution = await loadLiveDistribution(storage);
+    if (!(await hasUsableMergedLiveOutput(distribution))) return [];
+
+    // 合并模式只允许一个聚合入口。保留旧入口的请求参数，但只保留一个。
+    const existing = Array.isArray(parsed.lives) ? parsed.lives : [];
+    const aggregate = existing.find((live) => {
+      const url = (live.url || live.api || '').trim();
+      if (!url) return false;
+      try {
+        return !isSeparatedLivePointer(new URL(url, 'https://local.invalid').pathname);
+      } catch {
+        return false;
+      }
+    });
+    const url = aggregate
+      ? (aggregate.url || aggregate.api || `${baseUrl}/live`)
+      : `${baseUrl}/live`;
+    return [{
+      ...(aggregate || { name: '直播(聚合)', type: 0 }),
+      url,
+    } as TVBoxLive];
+  }
+
+  /**
+   * 所有主配置出口的统一直播模式应用函数：
+   * 1) 未勾选附带直播时严格清空 lives；
+   * 2) separated/merged 互斥，绝不返回另一种模式的入口。
+   */
+  async function applyLiveOutputMode(
+    cached: string,
+    options: { attachLives: boolean },
+  ): Promise<string> {
+    let parsed: TVBoxConfig;
+    try {
+      parsed = JSON.parse(cached) as TVBoxConfig;
+    } catch {
+      return cached;
+    }
+    if (!options.attachLives) {
+      replaceMainConfigLives(parsed, []);
+      return JSON.stringify(parsed);
+    }
+    replaceMainConfigLives(parsed, await resolveModeAwareLives(parsed));
+    return JSON.stringify(parsed);
+  }
+  /**
+   * 客户端启动配置裁剪。完整聚合结果始终保存在 KV_MERGED_CONFIG，
+   * 根地址默认只返回启动必需项，避免影视仓串行初始化大量远程 JAR/解析器。
+   */
+  async function buildStartupConfig(cached: string, authCode?: ClientAuthCode): Promise<string> {
+    let quota: SearchQuotaConfig;
+    try {
+      quota = await loadSearchQuota(storage);
+    } catch {
+      return cached;
+    }
+
+    let parsed: TVBoxConfig;
+    try {
+      parsed = JSON.parse(cached) as TVBoxConfig;
+    } catch {
+      return cached;
+    }
+
+    const distributionSelectionMode = authCode?.selectionMode
+      || quota.selectionMode
+      || (authCode?.bucketLimits || quota.bucketLimits ? 'category' : 'simple');
+    const distributionBucketLimits = distributionSelectionMode === 'category'
+      ? (authCode?.bucketLimits ?? quota.bucketLimits)
+      : undefined;
+    const distributionMaxSites = authCode?.maxSites ?? quota.maxSites ?? -1;
+    const distributionPins = mergeSourcePins(quota, authCode || {});
+    const blockedKeys = new Set(
+      (quota.blockedKeys || []).filter((key): key is string => typeof key === 'string')
+    );
+    const allSites = Array.isArray(parsed.sites) ? parsed.sites : [];
+
+    // 优先使用全量质量分级池：池内已按“优 > 良 > 可用 > 未探测 > 不可用”
+    // 且同级按速度排序。它覆盖过滤不可达之前的完整可搜索池，因此可以
+    // 恢复被旧全局配额关掉的站点；实际下发数量由根策略或鉴权码控制。
+    let qualityPool = null;
+    try {
+      qualityPool = await loadQualityPool(storage);
+    } catch {
+      qualityPool = null;
+    }
+    const qualityHealth = getQualityPoolHealth(qualityPool);
+    // Do not let an old snapshot keep controlling the root after a prolonged
+    // outage. The aggregation config remains available, and full selection
+    // falls back to the complete deduplicated candidate set until grading recovers.
+    const effectiveQualityPool = qualityHealth.state === 'fresh' || qualityHealth.state === 'stale'
+      ? qualityPool
+      : null;
+
+    const qualityGradeByKey = new Map<string, SiteQualityGrade>();
+    if (effectiveQualityPool && Array.isArray(effectiveQualityPool.entries)) {
+      for (const entry of effectiveQualityPool.entries) {
+        if (!qualityGradeByKey.has(entry.key)) qualityGradeByKey.set(entry.key, entry.grade);
+      }
+    }
+
+    const [candidateSites, fullCandidateSites] = await Promise.all([
+      loadQualityCandidates(storage).catch(() => []),
+      loadFullCandidateSites(),
+    ]);
+    // The current/final config wins for mutable fields, while the complete
+    // snapshots restore source objects that a legacy quota removed.
+    const mergedCandidateSites = mergeSiteObjects(
+      [...candidateSites, ...allSites],
+      fullCandidateSites,
+    );
+    const candidateSearchableKeys = new Set(
+      mergedCandidateSites
+        .filter((site) => site.searchable === 1 && !blockedKeys.has(site.key))
+        .map((site) => site.key),
+    );
+
+    // 根链接和鉴权码默认都保留全部客户端后备源；质量池顺序仍然决定优先级。
+    // 只有明确的 0/N/-1 才会关闭、限制或全选 untestable。
+    const hasUntestableLimit = distributionBucketLimits?.quality?.untestable !== undefined;
+    const maxUntestable = hasUntestableLimit
+      ? distributionBucketLimits!.quality!.untestable!
+      : DEFAULT_CLIENT_FALLBACK_LIMIT;
+    const allowUntestable = maxUntestable !== 0;
+    const distributableKeys = distributableKeysFromPool(effectiveQualityPool, {
+      includeUntestable: allowUntestable,
+      maxUntestable,
+      eligibleKeys: candidateSearchableKeys,
+    });
+
+    const candidateByKey = new Map(
+      mergedCandidateSites
+        .filter((site) => !blockedKeys.has(site.key))
+        .map((site) => [site.key, site]),
+    );
+    const siteByKey = new Map(candidateByKey);
+    // Restore the original quickSearch marker from the quality snapshots;
+    // maxQuickSearch may have zeroed it in the current merged config.
+    const originalQuickSearch = new Map<string, number | undefined>();
+    for (const site of [...candidateSites, ...fullCandidateSites]) {
+      if (!originalQuickSearch.has(site.key)) originalQuickSearch.set(site.key, site.quickSearch);
+    }
+    for (const [key, site] of siteByKey) {
+      if (originalQuickSearch.has(key)) siteByKey.set(key, { ...site, quickSearch: originalQuickSearch.get(key) });
+    }
+
+
+    let orderedSites: TVBoxSite[] = [];
+    if (effectiveQualityPool && Array.isArray(effectiveQualityPool.entries) && effectiveQualityPool.entries.length > 0) {
+      // 质量池只包含可搜索源；先按质量池顺序恢复它们，再补入不能由服务端
+      // 测速、但可能承载 JAR/扩展功能的非搜索源。类型数量限制会在这份
+      // 完整有序列表之后执行，保证“不选/前 N”对扩展源同样有效。
+      const restored: TVBoxSite[] = [];
+      const restoredKeys = new Set<string>();
+      for (const entry of effectiveQualityPool.entries) {
+        if (blockedKeys.has(entry.key)) continue;
+        const site = siteByKey.get(entry.key);
+        if (!site || site.searchable !== 1 || !distributableKeys.has(entry.key)) continue;
+        restored.push(site);
+        restoredKeys.add(site.key);
+      }
+      const functionalSites = [...siteByKey.values()].filter((site) => site.searchable !== 1 && !blockedKeys.has(site.key) && !restoredKeys.has(site.key));
+      orderedSites = [...restored, ...functionalSites];
+    } else {
+      // 质量池尚未生成/已过期时不另设隐式上限，合并当前配置与候选快照并按 key 去重。
+      const fallbackByKey = new Map<string, TVBoxSite>();
+      for (const site of [...allSites, ...candidateSites]) {
+        if (blockedKeys.has(site.key)) continue;
+        const current = siteByKey.get(site.key) || site;
+        if (!fallbackByKey.has(site.key)) fallbackByKey.set(site.key, current);
+      }
+      orderedSites = [...fallbackByKey.values()];
+    }
+
+    // 缓存启动链路和聚合下发链路共用同一套置顶占位规则。调用前已完成
+    // 屏蔽、质量池、可下发性和 sourceMode 门禁，置顶不会绕过它们。
+    orderedSites = selectSiteDistribution(
+      orderedSites,
+      {
+        selectionMode: distributionSelectionMode,
+        maxSites: distributionMaxSites,
+        bucketLimits: distributionSelectionMode === 'category' ? distributionBucketLimits : undefined,
+        pinnedKeys: distributionPins.pinnedKeys,
+        categoryPinnedKeys: distributionPins.categoryPinnedKeys,
+        enforceTypeOnNonSearchable: true,
+      },
+      (site) => qualityGradeByKey.get(site.key) || 'untestable',
+    );
+    // 轻量启动要等远程 JAR 已落到本部署缓存后再下发，避免客户端逐个等待
+    // 慢速上游；完整启动模式不做这层裁剪。客户端插件 type=3 源始终保留，
+    // 因为它们在客户端登录后可直接使用。/config-full.json 始终保留完整配置。
+    const leanStartup = quota.startupMode !== 'full' && quota.leanStartup !== false;
+    let eligibleSites = orderedSites;
+    let jarReadyKeys = new Set<string>();
+    if (leanStartup) {
+      jarReadyKeys = await loadJarReadyKeys(storage);
+      eligibleSites = orderedSites.filter((site) => {
+        // 可搜索源不能因本部署尚未预取 JAR 而从根配置消失；
+        // JAR 就绪门槛只用于不可搜索的远程扩展，避免增加客户端启动等待。
+        if (site.type !== 3 || site.searchable === 1) return true;
+        const key = getJarKeyForSite(site, parsed.spider);
+        // 直连 CDN JAR 无需等待本部署预取；只有实际代理 JAR 才要求 ready。
+        return !key || jarReadyKeys.has(key);
+      });
+    }
+
+    // 置顶是用户显式选择，轻量启动时也保留；普通候选才按模式门控。
+    // 可搜索源数量由鉴权码控制，全局根配置不再按数量截断。
+    // selected 模式仅放行已勾选 key。
+
+    let startupSites = eligibleSites;
+
+    // 根配置的快速搜索是独立策略：0=不额外裁剪；非 0 时按最终顺序
+    // 仅保留前 N 个 quickSearch 源，其余仅关闭 quickSearch，不删站点。
+    const startupQuickLimit = quota.maxStartupQuickSearch ?? 0;
+    if (startupQuickLimit > 0) {
+      let keptQuick = 0;
+      startupSites = startupSites.map((site) => {
+        if (site.searchable !== 1 || site.quickSearch === 0) return site;
+        if (keptQuick < startupQuickLimit) {
+          keptQuick++;
+          return site;
+        }
+        return { ...site, quickSearch: 0 };
+      });
+    }
+
+    parsed.sites = startupSites;
+    console.log('[startup] mode=' + (leanStartup ? 'lean' : 'full')
+      + ' jar-ready=' + jarReadyKeys.size
+      + ' type3-kept=' + parsed.sites.filter((site) => site.type === 3).length);
+
+    // 主配置是否附带直播由直播管理页统一控制；不再隐式截断为固定条数。
+    // 关闭附带后，/live、/lives 与 /live.json 仍作为独立受鉴权链接可用。
+    const liveDistribution = await loadLiveDistribution(storage);
+    if (!(await shouldAttachLives(liveDistribution, authCode))) {
+      replaceMainConfigLives(parsed, []);
+    } else {
+      replaceMainConfigLives(parsed, await resolveModeAwareLives(parsed));
+    }
+
+    const parses = Array.isArray(parsed.parses) ? parsed.parses : [];
+    const maxParses = quota.maxParses ?? 0;
+    parsed.parses = maxParses > 0 ? parses.slice(0, maxParses) : parses;
+
+    // 只有最终仍存在 type=3 源时才保留全局 spider；没有任何 JAR/扩展站点时，
+    // 必须移除，避免客户端下载与初始化未使用的整包插件。
+    if (!parsed.sites.some((site) => site.type === 3)) {
+      delete parsed.spider;
+    }
+    return JSON.stringify(parsed);
+  }
+  // 完整配置保留非搜索扩展等功能性内容，但搜索源仍必须经过统一质量
+  // 分发边界；applySourceDistribution 会排除不在质量池中的 searchable
+  // 源，untestable 默认保留、只有鉴权/根策略显式设为 0 时才排除。
+  async function filterExcludedQualitySites(cached: string): Promise<string> {
+    let quota: SearchQuotaConfig;
+    try {
+      quota = await loadSearchQuota(storage);
+    } catch {
+      return cached;
+    }
+
+    const blocked = new Set<string>(
+      (quota.blockedKeys || []).filter((key): key is string => typeof key === 'string')
+    );
+    const qualityExcluded = new Set<string>();
+    try {
+      const pool = await loadQualityPool(storage);
+      const health = getQualityPoolHealth(pool);
+      // An expired snapshot is no longer authoritative. Do not apply its
+      // exclusions before the complete provisional distribution has a chance
+      // to select the current deduplicated fallback set.
+      if (health.state === 'fresh' || health.state === 'stale') {
+        for (const key of excludedQualityKeys(pool)) qualityExcluded.add(key);
+      }
+    } catch {
+      // 显式屏蔽仍然生效，质量池缺失不应导致屏蔽失效。
+    }
+
+    if (blocked.size === 0 && qualityExcluded.size === 0) return cached;
+
+    let parsed: TVBoxConfig;
+    try {
+      parsed = JSON.parse(cached) as TVBoxConfig;
+    } catch {
+      return cached;
+    }
+    if (!Array.isArray(parsed.sites)) return cached;
+    parsed.sites = parsed.sites.filter((site) => {
+      if (blocked.has(site.key)) return false;
+      // A non-searchable JAR/plugin is a functional extension, not a search
+      // candidate. Keep it in /config-full.json even when its quality pool
+      // entry is untestable or stale; searchable entries are still removed.
+      return site.searchable !== 1 || !qualityExcluded.has(site.key);
+    });
+    return JSON.stringify(parsed);
+  }
+
+  function configBody(body: string, headers: Record<string, string>): Response {
+    // 不手工压缩：Cloudflare 边缘可能在客户端未请求 gzip 时剥离
+    // Content-Encoding，却保留压缩字节，导致 TVBox/影视仓 JSON 解析失败。
+    // 始终保持原始 JSON，由平台按 Accept-Encoding 正常协商压缩。
+    return new Response(body, {
+      status: 200,
+      headers: { ...headers, Vary: 'Accept-Encoding' },
+    });
+  }
+
+  // ─── 主配置 ────────────────────────────────────────────
+  const handleRootConfig = async (c: any) => {
+    const baseUrl = await resolveBaseUrl(c);
+    if (baseUrl instanceof Response) return baseUrl;
+
+    // Authenticate before any KV read, repair, or startup build work.
+    const resolved = await resolveClientAuthContext(c, baseUrl);
+    if (resolved.failure) {
+      return c.json({ error: resolved.failure.message, code: resolved.failure.code }, resolved.failure.status as any);
+    }
+    const ctx = resolved.context!;
+
+    let cached = await storage.get(KV_MERGED_CONFIG);
+
+    if (!cached) {
+      return c.json(
+        { error: 'No config available yet. Add sources in /admin and trigger a refresh.' },
+        503,
+      );
+    }
+
+    cached = await buildStartupConfig(cached, ctx.authCode);
+    cached = await applyClientContextToConfigBody(cached, ctx);
+
+    return configBody(cached, {
+      'Content-Type': 'application/json; charset=utf-8',
+      'Cache-Control': 'no-store, no-cache, must-revalidate',
+      'Access-Control-Allow-Origin': '*',
+    });
+  };
+  app.get('/', handleRootConfig);
+  app.get('/auth/:code', handleRootConfig);
+  app.get('/auth/:code/', handleRootConfig);
+
+  // ─── 纯直播配置 ────────────────────────────────────────
+  const handleLive = async (c: any) => {
+    const baseUrl = await resolveBaseUrl(c);
+    if (baseUrl instanceof Response) return baseUrl;
+    const authResolved = await resolveOrRejectClientContext(c, baseUrl);
+    if (authResolved.response) return authResolved.response;
+    const authContext = authResolved.context!;
+    const renderLiveText = (text: string): string => applyAuthPrefixToProxyUrls(
+      applyBaseUrlPlaceholder(text, authContext.rootBaseUrl),
+      authContext,
+    );
+    const liveDisabled = (await storage.get(KV_LIVE_DISABLED)) === 'true';
+    if (liveDisabled) {
+      return c.body('', 200, {
+        'Content-Type': 'text/plain; charset=utf-8',
+        'Cache-Control': 'no-store',
+        'Access-Control-Allow-Origin': '*',
+        'X-Live-Source-State': 'disabled',
+      });
+    }
+
+    const liveDistribution = await loadLiveDistribution(storage);
+    const liveMergeMode = (await storage.get(KV_LIVE_MERGE_MODE)) === 'merged' ? 'merged' : 'separated';
+
+    // 客户端请求只读取聚合阶段/运行时重建好的缓存，绝不在请求路径回源。
+    // 缓存必须与当前模式、策略和源清单指纹一致；旧 runtime 文本可能是
+    // merged 时代产物，模式或策略已切换后继续返回会把错误线路下发给 App。
+    const expectedFingerprint = await computeLiveOutputFingerprint(storage, toLiveDistributionPolicy(liveDistribution));
+    const cacheFingerprint = await storage.get(KV_LIVE_OUTPUT_FINGERPRINT);
+    const prebuiltVersion = await storage.get(KV_LIVE_MERGED_TXT_VERSION);
+    const runtimeVersion = await storage.get(KV_LIVE_RUNTIME_TXT_VERSION);
+    const expectedVersion = `${liveMergeMode}:${expectedFingerprint}`;
+    const freshCache = cacheFingerprint === expectedFingerprint
+      && prebuiltVersion === expectedVersion
+      && runtimeVersion === expectedVersion;
+    const prebuiltTxt = await storage.get(KV_LIVE_MERGED_TXT);
+    const hasUsablePrebuiltTxt = freshCache
+      && Boolean(prebuiltTxt && prebuiltTxt.trim()
+        && prebuiltTxt !== KV_LIVE_MERGED_TXT_FALLBACK
+        && prebuiltTxt.includes('#genre#'))
+      && !containsBlockedLiveUrl(prebuiltTxt!);
+    if (hasUsablePrebuiltTxt && prebuiltTxt) {
+      return c.body(renderLiveText(prebuiltTxt), 200, {
+        'Content-Type': 'text/plain; charset=utf-8',
+        'Cache-Control': 'no-store',
+        'Access-Control-Allow-Origin': '*',
+        'X-Live-Source-State': 'ready',
+      });
+    }
+
+    const runtimeTxt = await storage.get(KV_LIVE_RUNTIME_TXT);
+    const hasUsableRuntimeTxt = freshCache
+      && Boolean(runtimeTxt && runtimeTxt.trim() && runtimeTxt.includes('#genre#'))
+      && !containsBlockedLiveUrl(runtimeTxt!);
+    if (hasUsableRuntimeTxt && runtimeTxt) {
+      return c.body(renderLiveText(runtimeTxt), 200, {
+        'Content-Type': 'text/plain; charset=utf-8',
+        'Cache-Control': 'no-store',
+        'Access-Control-Allow-Origin': '*',
+        'X-Live-Source-State': 'runtime-cache',
+      });
+    }
+
+    // 缓存缺失或指纹不一致时必须走统一重建器。它会同时刷新 runtime tree、
+    // merged/runtime TXT、版本号和指纹；只补版本号而不写 TXT 会让下一次请求
+    // 把旧的超额缓存误判为最新。
+    try {
+      const rebuilt = await rebuildLiveOutputSafe('live-request-recovery');
+      if (!rebuilt.ok) {
+        throw new Error(rebuilt.error || 'unknown live output rebuild error');
+      }
+      const unifiedTxt = await storage.get(KV_LIVE_MERGED_TXT);
+      if (unifiedTxt && unifiedTxt.trim() && unifiedTxt.includes('#genre#')) {
+        return c.body(renderLiveText(unifiedTxt), 200, {
+          'Content-Type': 'text/plain; charset=utf-8',
+          'Cache-Control': 'no-store',
+          'Access-Control-Allow-Origin': '*',
+          'X-Live-Source-Filtered': '1',
+          'X-Live-Source-State': 'rebuilt',
+        });
+      }
+    } catch (error: unknown) {
+      console.warn('[live] Cache rebuild failed:', error instanceof Error ? error.message : String(error));
+    }
+
+    return c.body('', 200, {
+      'Content-Type': 'text/plain; charset=utf-8',
+      'Cache-Control': 'no-store',
+      'Access-Control-Allow-Origin': '*',
+      'X-Live-Source-State': 'unavailable',
+    });
+  };
+  app.get('/live', handleLive);
+  app.get('/lives', handleLive);
+  app.get('/live-config', handleLive);
+  app.get('/auth/:code/live', handleLive);
+  app.get('/auth/:code/lives', handleLive);
+  app.get('/auth/:code/live-config', handleLive);
+
+  // ─── .json 下载别名 ────────────────────────────────────
+  const handleIndexConfig = async (c: any) => {
+    const baseUrl = await resolveBaseUrl(c);
+    if (baseUrl instanceof Response) return baseUrl;
+
+    // Authenticate before any KV read, repair, or startup build work.
+    const resolved = await resolveClientAuthContext(c, baseUrl);
+    if (resolved.failure) {
+      return c.json({ error: resolved.failure.message, code: resolved.failure.code }, resolved.failure.status as any);
+    }
+    const ctx = resolved.context!;
+
+    let cached = await storage.get(KV_MERGED_CONFIG);
+    if (!cached) {
+      return c.json({ error: 'No config available yet.' }, 503);
+    }
+    cached = await buildStartupConfig(cached, ctx.authCode);
+    cached = await applyClientContextToConfigBody(cached, ctx);
+    return configBody(cached, {
+      'Content-Type': 'application/json; charset=utf-8',
+      'Cache-Control': 'no-store, no-cache, must-revalidate',
+      'Access-Control-Allow-Origin': '*',
+      'Content-Disposition': 'attachment; filename="tvbox-config.json"',
+    });
+  };
+  app.get('/index.json', handleIndexConfig);
+  app.get('/auth/:code/index.json', handleIndexConfig);
+
+  // 完整配置入口：不受轻量启动模式影响，始终返回功能完整但质量受控的
+  // 聚合结果。它不会把质量池之外的 searchable 源重新带回客户端。
+  const handleFullConfig = async (c: any) => {
+    let stage = 'base-url';
+    try {
+      const baseUrl = await resolveBaseUrl(c);
+      if (baseUrl instanceof Response) return baseUrl;
+
+      // Authenticate before any KV read, repair, or quality filtering work.
+      stage = 'auth';
+      const resolved = await resolveClientAuthContext(c, baseUrl);
+      if (resolved.failure) {
+        return c.json({ error: resolved.failure.message, code: resolved.failure.code }, resolved.failure.status as any);
+      }
+      const ctx = resolved.context!;
+
+      stage = 'read-full-config';
+      // 客户端入口必须读取黑名单过滤后的最终配置。KV_MERGED_CONFIG_FULL
+      // 供管理端显示屏蔽源，包含不在最终来源边界内的站点，不能优先返回。
+      let cached = await storage.get(KV_MERGED_CONFIG)
+        || await storage.get(KV_MERGED_CONFIG_FULL);
+      if (!cached) {
+        return c.json({ error: 'No config available yet.' }, 503);
+      }
+      stage = 'quality-filter';
+      cached = await filterExcludedQualitySites(cached);
+      stage = 'live-output-mode';
+      cached = await applyLiveOutputMode(cached, {
+        attachLives: await shouldAttachLives(await loadLiveDistribution(storage), ctx.authCode),
+      });
+      stage = 'source-distribution';
+      cached = await applyClientContextToConfigBody(cached, ctx);
+      stage = 'serialize-response';
+      const response = configBody(cached, {
+        'Content-Type': 'application/json; charset=utf-8',
+        'Cache-Control': 'no-store, no-cache, must-revalidate',
+        'Access-Control-Allow-Origin': '*',
+        'Content-Disposition': 'attachment; filename="tvbox-config-full.json"',
+      });
+      return response;
+    } catch (error: unknown) {
+      const message = error instanceof Error ? error.message : String(error);
+      logger.errorFields('routes', 'config-full-failed', { stage, message });
+      return c.json({ error: 'Full config processing failed.', code: 'config_full_failed' }, 500);
+    }
+  };
+  app.get('/config-full.json', handleFullConfig);
+  app.get('/auth/:code/config-full.json', handleFullConfig);
+  const handleLiveJson = async (c: any) => {
+    const baseUrl = await resolveBaseUrl(c);
+    if (baseUrl instanceof Response) return baseUrl;
+    const authResolved = await resolveOrRejectClientContext(c, baseUrl);
+    if (authResolved.response) return authResolved.response;
+    const authContext = authResolved.context!;
+    const liveOutputMode = await loadLiveOutputMode();
+
+    let lives: TVBoxLive[];
+    if (liveOutputMode === 'separated') {
+      // 分离模式只导出当前质量池中入选的独立代理入口。
+      lives = await getSeparatedLives(authContext.rootBaseUrl);
+    } else {
+      // 合并模式只导出一个聚合入口，不能回放旧数据里的分离指针。
+      lives = await resolveModeAwareLives({} as TVBoxConfig);
+      lives = JSON.parse(
+        applyBaseUrlPlaceholder(JSON.stringify(lives), authContext.rootBaseUrl),
+      ) as TVBoxLive[];
+    }
+
+    lives = filterBlockedLiveEntries(lives);
+
+    return c.body(applyAuthPrefixToProxyUrls(JSON.stringify({ lives }), authContext), 200, {
+      'Content-Type': 'application/json; charset=utf-8',
+      'Cache-Control': 'public, max-age=1800, stale-while-revalidate=86400',
+      'Access-Control-Allow-Origin': '*',
+      'Content-Disposition': 'attachment; filename="tvbox-live.json"',
+    });
+  };
+  app.get('/live.json', handleLiveJson);
+  app.get('/lives.json', handleLiveJson);
+  app.get('/auth/:code/live.json', handleLiveJson);
+  app.get('/auth/:code/lives.json', handleLiveJson);
+  // ─── 监控面板 ──────────────────────────────────────────
+  app.get('/status', (c) => {
+    return c.html(dashboardHtml);
+  });
+
+  app.get('/status-data', async (c) => {
+    const lastUpdateRaw = await storage.get(KV_LAST_UPDATE);
+    const storedUpdateError = await storage.get(KV_LAST_UPDATE_ERROR);
+    const sources = await storage.get(KV_MANUAL_SOURCES);
+    const macCMSSources = await storage.get(KV_MACCMS_SOURCES);
+    const liveSources = await storage.get(KV_LIVE_SOURCES);
+    const cached = await storage.get(KV_MERGED_CONFIG);
+
+    let siteCount = 0;
+    let parseCount = 0;
+    let liveCount = 0;
+    if (cached) {
+      try {
+        const parsed = JSON.parse(cached);
+        siteCount = parsed.sites?.length || 0;
+        parseCount = parsed.parses?.length || 0;
+        liveCount = parsed.lives?.length || 0;
+      } catch {
+        // ignore
+      }
+    }
+
+    const parsedLastUpdate = lastUpdateRaw ? Date.parse(lastUpdateRaw) : Number.NaN;
+    const lastUpdate = lastUpdateRaw && Number.isFinite(parsedLastUpdate)
+      ? new Date(parsedLastUpdate).toISOString()
+      : 'never';
+    const legacyLastUpdateError = lastUpdateRaw?.startsWith('ERROR @') ? lastUpdateRaw : null;
+
+    const warnings: string[] = [];
+    if (config.dockerMissingBaseUrl) {
+      warnings.push('docker_no_base_url');
+    }
+
+    return c.json({
+      lastUpdate,
+      lastUpdateError: storedUpdateError || legacyLastUpdateError || null,
+      sourceCount: sources ? JSON.parse(sources).length : 0,
+      macCMSCount: macCMSSources ? JSON.parse(macCMSSources).length : 0,
+      liveSourceCount: liveSources ? JSON.parse(liveSources).length : 0,
+      sites: siteCount,
+      parses: parseCount,
+      lives: liveCount,
+      warnings,
+      dirty: await getDirtyMarker(storage),
+    });
+  });
+
+  // ─── 源健康状态（无认证，Dashboard 需要访问）─────────────
+  app.get('/source-status', async (c) => {
+    const raw = await storage.get(KV_SOURCE_HEALTH);
+    const records = raw ? JSON.parse(raw) : [];
+    return c.json(records);
+  });
+
+  // ─── Admin 页面 ────────────────────────────────────────
+  app.get('/admin', (c) => {
+    c.header('Cache-Control', 'no-store, no-cache, must-revalidate');
+    c.header('Pragma', 'no-cache');
+    return c.html(adminHtml);
+  });
+
+  // ─── 存储诊断（需鉴权，仅返回掩码后的远端信息）─────────
+  app.get('/admin/storage-diagnostics', async (c) => {
+    if (!verifyAdmin(c.req.raw, config)) {
+      return c.json({ error: 'Unauthorized' }, 401);
+    }
+    const diagnostics = await rawStorage.getDiagnostics?.();
+    return c.json(diagnostics || { mode: 'direct', remoteConfigured: false });
+  });
+
+  // ─── Admin API（需鉴权）────────────────────────────────
+  app.route('/', createSourceManagementRouter({ storage, config, onDirty: markOutputDirty }));
+
+  // ─── 名称定制 API ──────────────────────────────────────
+  app.get('/admin/name-transform', async (c) => {
+    if (!verifyAdmin(c.req.raw, config)) {
+      return c.json({ error: 'Unauthorized' }, 401);
+    }
+    const raw = await storage.get(KV_NAME_TRANSFORM);
+    const transform: NameTransformConfig = raw ? JSON.parse(raw) : {};
+    return c.json(transform);
+  });
+
+  app.put('/admin/name-transform', async (c) => {
+    if (!verifyAdmin(c.req.raw, config)) {
+      return c.json({ error: 'Unauthorized' }, 401);
+    }
+
+    let body: NameTransformConfig;
+    try {
+      body = await c.req.json();
+    } catch {
+      return c.json({ error: 'Invalid JSON' }, 400);
+    }
+
+    // 验证额外正则语法
+    if (body.extraCleanPatterns) {
+      for (const p of body.extraCleanPatterns) {
+        try { new RegExp(p); } catch {
+          return c.json({ error: `Invalid regex: ${p}` }, 400);
+        }
+      }
+    }
+
+    const transform: NameTransformConfig = {
+      prefix: body.prefix || undefined,
+      suffix: body.suffix || undefined,
+      promoReplacement: body.promoReplacement || undefined,
+      extraCleanPatterns: body.extraCleanPatterns?.length ? body.extraCleanPatterns : undefined,
+    };
+
+    await storage.put(KV_NAME_TRANSFORM, JSON.stringify(transform));
+    await markOutputDirty();
+    return c.json({ success: true });
+  });
+
+  // ─── 定时任务间隔与每日时刻 API ────────────────────────
+  app.get('/admin/cron-interval', async (c) => {
+    if (!verifyAdmin(c.req.raw, config)) {
+      return c.json({ error: 'Unauthorized' }, 401);
+    }
+    const [raw, rawTime] = await Promise.all([
+      storage.get(KV_CRON_INTERVAL),
+      storage.get(KV_CRON_TIME),
+    ]);
+    const interval = raw ? parseInt(raw) : DEFAULT_CRON_INTERVAL;
+    const time = normalizeCronTime(rawTime || cronTimeFromSchedule(config.cronSchedule));
+    return c.json({ interval, time });
+  });
+
+  app.put('/admin/cron-interval', async (c) => {
+    if (!verifyAdmin(c.req.raw, config)) {
+      return c.json({ error: 'Unauthorized' }, 401);
+    }
+
+    let body: { interval?: number; time?: string };
+    try {
+      body = await c.req.json();
+    } catch {
+      return c.json({ error: 'Invalid JSON' }, 400);
+    }
+
+    const interval = body.interval;
+    const validIntervals = [60, 180, 360, 720, 1440];
+    if (!interval || !validIntervals.includes(interval)) {
+      return c.json({ error: `interval must be one of: ${validIntervals.join(', ')}` }, 400);
+    }
+
+    const time = normalizeCronTime(body.time ?? DEFAULT_CRON_TIME);
+    if (body.time !== undefined && !isValidCronTime(body.time)) {
+      return c.json({ error: 'time must use HH:MM format' }, 400);
+    }
+
+    await Promise.all([
+      storage.put(KV_CRON_INTERVAL, String(interval)),
+      storage.put(KV_CRON_TIME, time),
+    ]);
+
+    if (deps.onCronIntervalChange) {
+      deps.onCronIntervalChange(interval, time);
+    }
+
+    return c.json({ success: true, interval, time });
+  });
+
+  // ─── 站点测速开关 ──────────────────────────────────────
+  app.get('/admin/speed-test', async (c) => {
+    if (!verifyAdmin(c.req.raw, config)) {
+      return c.json({ error: 'Unauthorized' }, 401);
+    }
+    const raw = await storage.get(KV_SPEED_TEST_ENABLED);
+    return c.json({ enabled: raw !== 'false' });
+  });
+
+  app.put('/admin/speed-test', async (c) => {
+    if (!verifyAdmin(c.req.raw, config)) {
+      return c.json({ error: 'Unauthorized' }, 401);
+    }
+
+    let body: { enabled?: boolean };
+    try {
+      body = await c.req.json();
+    } catch {
+      return c.json({ error: 'Invalid JSON' }, 400);
+    }
+
+    if (typeof body.enabled !== 'boolean') {
+      return c.json({ error: 'enabled must be a boolean' }, 400);
+    }
+
+    await storage.put(KV_SPEED_TEST_ENABLED, String(body.enabled));
+    await markOutputDirty();
+    return c.json({ success: true, enabled: body.enabled });
+  });
+
+  // ─── 边缘函数代理配置 Admin API ──────────────────────
+  app.get('/admin/edge-proxies', async (c) => {
+    if (!verifyAdmin(c.req.raw, config)) return c.json({ error: 'Unauthorized' }, 401);
+    const raw = await storage.get(KV_EDGE_PROXIES);
+    return c.json(raw ? JSON.parse(raw) : {});
+  });
+
+  app.put('/admin/edge-proxies', async (c) => {
+    if (!verifyAdmin(c.req.raw, config)) return c.json({ error: 'Unauthorized' }, 401);
+    let body: { cf?: string; vercel?: string };
+    try { body = await c.req.json(); } catch { return c.json({ error: 'Invalid JSON' }, 400); }
+    // 清理尾部斜杠
+    const clean = {
+      cf: body.cf?.replace(/\/+$/, '') || undefined,
+      vercel: body.vercel?.replace(/\/+$/, '') || undefined,
+    };
+    await storage.put(KV_EDGE_PROXIES, JSON.stringify(clean));
+    storage.clear();
+    return c.json({ success: true, ...clean });
+  });
+
+  // ─── Fetch 代理端点（仅 CF 版，供本地 Docker 中转请求）──
+  if (config.workerBaseUrl) {
+    app.get('/fetch-proxy', async (c) => {
+      // 认证：adminToken 或 refreshToken
+      const auth = c.req.raw.headers.get('Authorization');
+      const validTokens = [config.adminToken, config.refreshToken].filter(Boolean);
+      if (validTokens.length > 0 && !validTokens.some((t) => auth === `Bearer ${t}`)) {
+        return c.json({ error: 'Unauthorized' }, 401);
+      }
+
+      const targetUrl = c.req.query('url');
+      if (!targetUrl || (!targetUrl.startsWith('http://') && !targetUrl.startsWith('https://'))) {
+        return c.json({ error: 'Missing or invalid ?url= parameter' }, 400);
+      }
+
+      try {
+        const resp = await fetch(targetUrl, {
+          headers: {
+            'User-Agent': c.req.header('X-Proxy-UA') || 'okhttp/3.12.0',
+          },
+          redirect: 'follow',
+        });
+
+        return new Response(resp.body, {
+          status: resp.status,
+          headers: {
+            'Content-Type': resp.headers.get('Content-Type') || 'application/octet-stream',
+            'Access-Control-Allow-Origin': '*',
+          },
+        });
+      } catch (error: unknown) {
+        const msg = error instanceof Error ? error.message : String(error);
+        return c.json({ error: msg }, 502);
+      }
+    });
+  }
+
+  // ─── 搜索配额管理 ──────────────────────────────────────
+  app.get('/admin/search-quota', async (c) => {
+    if (!verifyAdmin(c.req.raw, config)) return c.json({ error: 'Unauthorized' }, 401);
+    const quota = await loadSearchQuota(storage);
+    return c.json(quota);
+  });
+
+  app.put('/admin/search-quota', async (c) => {
+    if (!verifyAdmin(c.req.raw, config)) return c.json({ error: 'Unauthorized' }, 401);
+    let body: Partial<SearchQuotaConfig>;
+    try { body = await c.req.json(); } catch { return c.json({ error: 'Invalid JSON' }, 400); }
+
+    const current = await loadSearchQuota(storage);
+    // 快速搜索上限为 0 时明确不限制；字段缺失则保留当前值，避免管理页
+    // 局部保存意外重置。旧版本自动写入的常量已由 loadSearchQuota 迁移。
+
+    if (typeof body.maxQuickSearch === 'number' && Number.isFinite(body.maxQuickSearch)) {
+      current.maxQuickSearch = Math.max(0, Math.floor(body.maxQuickSearch));
+    }
+    if (typeof body.maxStartupQuickSearch === 'number' && Number.isFinite(body.maxStartupQuickSearch)) {
+      current.maxStartupQuickSearch = Math.max(0, Math.floor(body.maxStartupQuickSearch));
+    }
+    if (typeof body.maxParses === 'number' && Number.isFinite(body.maxParses)) {
+      current.maxParses = Math.max(0, Math.floor(body.maxParses));
+    }
+    if (body.selectionMode === 'simple' || body.selectionMode === 'category') {
+      current.selectionMode = body.selectionMode;
+    }
+    if (typeof body.maxSites === 'number' && Number.isFinite(body.maxSites) && Number.isInteger(body.maxSites)) {
+      current.maxSites = body.maxSites === -1 ? -1 : Math.max(0, body.maxSites);
+    }
+    if (Array.isArray(body.blockedKeys)) {
+      current.blockedKeys = [...new Set(body.blockedKeys.filter((key): key is string => typeof key === 'string'))];
+    }
+    // autoLimit is retired in schema 8; the two user-facing caps are explicit.
+    if (typeof body.sortBySpeed === 'boolean') current.sortBySpeed = body.sortBySpeed;
+    if (typeof body.leanStartup === 'boolean') current.leanStartup = body.leanStartup;
+    if (body.startupMode === 'lean' || body.startupMode === 'full') current.startupMode = body.startupMode;
+    if (typeof body.pruneDeadParses === 'boolean') current.pruneDeadParses = body.pruneDeadParses;
+    if (body.bucketLimits !== undefined) {
+      current.bucketLimits = normalizeSiteBucketLimits(body.bucketLimits);
+    }
+    if (Array.isArray(body.pinnedKeys)) current.pinnedKeys = body.pinnedKeys;
+    if (Array.isArray(body.categoryPinnedKeys)) current.categoryPinnedKeys = body.categoryPinnedKeys;
+    {
+      const blocked = new Set(current.blockedKeys || []);
+      const normalize = (keys: unknown): string[] => Array.isArray(keys)
+        ? [...new Set(keys.filter((key): key is string => typeof key === 'string').map((key) => key.trim()).filter(Boolean))]
+        : [];
+      const desired = {
+        pinnedKeys: normalize(current.pinnedKeys).filter((key) => !blocked.has(key)),
+        categoryPinnedKeys: normalize(current.categoryPinnedKeys).filter((key) => !blocked.has(key)),
+      };
+      const pinned = reconcileSourcePins(current, desired);
+      current.pinnedKeys = pinned.pinnedKeys;
+      current.categoryPinnedKeys = pinned.categoryPinnedKeys;
+      current.pinSelectedAt = pinned.pinSelectedAt;
+    }
+
+    await saveSearchQuota(storage, current);
+    await markOutputDirty();
+    return c.json({ success: true, ...current });
+  });
+
+  app.post('/admin/search-quota/pinned', async (c) => {
+    if (!verifyAdmin(c.req.raw, config)) return c.json({ error: 'Unauthorized' }, 401);
+    let body: { keys?: string[]; scope?: 'global' | 'category' };
+    try { body = await c.req.json(); } catch { return c.json({ error: 'Invalid JSON' }, 400); }
+    if (!Array.isArray(body.keys)) return c.json({ error: 'keys must be an array' }, 400);
+
+    const current = await loadSearchQuota(storage);
+    const blocked = new Set(current.blockedKeys || []);
+    const globalPinned = new Set(current.pinnedKeys);
+    const categoryPinned = new Set(current.categoryPinnedKeys || []);
+    const scope = body.scope === 'category' ? 'category' : 'global';
+    for (const key of body.keys) {
+      if (typeof key !== 'string' || !key.trim() || blocked.has(key)) continue;
+      const normalizedKey = key.trim();
+      if (scope === 'category') {
+        globalPinned.delete(normalizedKey);
+        categoryPinned.add(normalizedKey);
+      } else {
+        categoryPinned.delete(normalizedKey);
+        globalPinned.add(normalizedKey);
+      }
+    }
+    const pinned = reconcileSourcePins(current, {
+      pinnedKeys: [...globalPinned],
+      categoryPinnedKeys: [...categoryPinned],
+    });
+    current.pinnedKeys = pinned.pinnedKeys;
+    current.categoryPinnedKeys = pinned.categoryPinnedKeys;
+    current.pinSelectedAt = pinned.pinSelectedAt;
+    await saveSearchQuota(storage, current);
+    await markOutputDirty();
+    return c.json({
+      success: true,
+      pinnedKeys: current.pinnedKeys,
+      categoryPinnedKeys: current.categoryPinnedKeys,
+      pinSelectedAt: current.pinSelectedAt,
+    });
+  });
+
+  app.delete('/admin/search-quota/pinned', async (c) => {
+    if (!verifyAdmin(c.req.raw, config)) return c.json({ error: 'Unauthorized' }, 401);
+    let body: { keys?: string[] };
+    try { body = await c.req.json(); } catch { return c.json({ error: 'Invalid JSON' }, 400); }
+    if (!Array.isArray(body.keys)) return c.json({ error: 'keys must be an array' }, 400);
+
+    const current = await loadSearchQuota(storage);
+    const removeSet = new Set(body.keys.filter((key): key is string => typeof key === 'string'));
+    const pinned = reconcileSourcePins(current, {
+      pinnedKeys: current.pinnedKeys.filter((key) => !removeSet.has(key)),
+      categoryPinnedKeys: (current.categoryPinnedKeys || []).filter((key) => !removeSet.has(key)),
+    });
+    current.pinnedKeys = pinned.pinnedKeys;
+    current.categoryPinnedKeys = pinned.categoryPinnedKeys;
+    current.pinSelectedAt = pinned.pinSelectedAt;
+    await saveSearchQuota(storage, current);
+    await markOutputDirty();
+    return c.json({
+      success: true,
+      pinnedKeys: current.pinnedKeys,
+      categoryPinnedKeys: current.categoryPinnedKeys,
+      pinSelectedAt: current.pinSelectedAt,
+    });
+  });
+
+  // 报告（admin 需鉴权）
+  app.get('/admin/search-quota/report', async (c) => {
+    if (!verifyAdmin(c.req.raw, config)) return c.json({ error: 'Unauthorized' }, 401);
+    const raw = await storage.get(KV_SEARCH_QUOTA_REPORT);
+    let report: Record<string, unknown> | null = null;
+    if (raw) {
+      try {
+        const parsed = JSON.parse(raw) as unknown;
+        if (parsed && typeof parsed === 'object') report = parsed as Record<string, unknown>;
+      } catch {
+        // 损坏的报告不能阻塞管理页；下面从已落盘的质量池和根配置重建只读报告。
+      }
+    }
+
+    if (!report) {
+      const [quota, qualityPool, fullRaw, mergedRaw] = await Promise.all([
+        loadSearchQuota(storage),
+        loadQualityPool(storage),
+        storage.get(KV_MERGED_CONFIG_FULL),
+        storage.get(KV_MERGED_CONFIG),
+      ]);
+      // 搜索页数字必须与客户端最终可见配置口径一致；KV_MERGED_CONFIG 是经过黑名单/配额处理后的最终版，优先使用它。
+      const configRaw = mergedRaw || fullRaw;
+      let sites: TVBoxSite[] = [];
+      if (configRaw) {
+        try {
+          const parsedConfig = JSON.parse(configRaw) as TVBoxConfig;
+          if (Array.isArray(parsedConfig.sites)) sites = parsedConfig.sites;
+        } catch {
+          // 根配置损坏时仍返回质量池统计，不伪装成报告为空。
+        }
+      }
+      // KV_MERGED_CONFIG 是黑名单 + applySearchQuota 之后的最终配置，直接统计
+      // searchable===1 即等价于上一次生效的配额报告口径，无需再与质量池求交。
+      const searchableKeys = new Set(sites.filter(site => site.searchable === 1).map(site => site.key));
+      const searchable = searchableKeys.size;
+      const quickSearchable = sites.filter(site => site.searchable === 1 && site.quickSearch !== 0).length;
+      const blockedCount = (quota.blockedKeys || []).length;
+      report = {
+        status: 'derived',
+        source: 'quality-snapshot-fallback',
+        derived: true,
+        updatedAt: qualityPool?.updatedAt,
+        totalSites: sites.length || qualityPool?.total || 0,
+        jsExcluded: 0,
+        searchable,
+        quickSearchable,
+        maxQuickSearch: quota.maxQuickSearch,
+        autoLimit: quota.autoLimit === true,
+        pinnedCount: [...new Set([...(quota.pinnedKeys || []), ...(quota.categoryPinnedKeys || [])])]
+          .filter(key => searchableKeys.has(key)).length,
+        blockedCount,
+        truncated: 0,
+        quickTruncated: 0,
+        speedSorted: quota.sortBySpeed !== false,
+        leanRemoved: 0,
+        qualityGrades: qualityPool?.grades ?? null,
+        qualityPoolHealth: getQualityPoolHealth(qualityPool),
+        message: raw ? 'Stored report is invalid; derived from current config and quality pool.' : 'No stored report yet; derived from current config and quality pool.',
+      };
+    }
+
+    const parseRaw = await storage.get(KV_PARSE_HEALTH_REPORT);
+    if (parseRaw) {
+      try {
+        const parseReport = JSON.parse(parseRaw) as Record<string, unknown>;
+        report.parseProbed = parseReport.probed;
+        report.parseRemoved = parseReport.removed;
+        report.parseTimeouts = parseReport.timeouts;
+        report.parseHttpErrors = parseReport.httpErrors;
+        report.parseNetworkErrors = parseReport.networkErrors;
+        report.parseLimit = parseReport.parseLimit;
+        report.parseTruncated = parseReport.parseTruncated;
+        report.parseKept = parseReport.parseKept;
+        report.parseProbeFailed = parseReport.failedProbe === true;
+      } catch {}
+    }
+    // The stored report may describe the grading snapshot before blacklist or
+    // final-config changes. Expose the effective pool explicitly so admin UI
+    // never treats the snapshot total as the currently selectable total.
+    const effectiveQualityPool = await loadQualityPool(storage);
+    const effectivePoolKeys = qualityPoolKeysFromPool(effectiveQualityPool);
+    const effectivePoolEntries = effectiveQualityPool?.entries.filter((entry) => effectivePoolKeys.has(entry.key)) || [];
+    // Quality-pool membership is authoritative for distribution. The legacy
+    // merged config may still be truncated by an old quota, so do not intersect
+    // the pool with that snapshot. Explicit blacklist entries remain excluded from
+    // the effective distributable count; the raw grading count is reported
+    // separately so operators can distinguish coverage from serving.
+    const configuredBlacklist = await loadBlacklist(storage);
+    const blacklistedFingerprints = new Set(configuredBlacklist.sites);
+    const qualityCandidateSites = await loadQualityCandidates(storage).catch(() => []);
+    const candidateKeySet = new Set(effectiveQualityPool ? effectivePoolEntries.map((entry) => entry.key) : []);
+    const candidateByKey = new Map(
+      qualityCandidateSites
+        .filter((site) => candidateKeySet.has(site.key))
+        .map((site) => [site.key, site]),
+    );
+    const distributablePoolEntries = effectiveQualityPool
+      ? (await Promise.all(effectivePoolEntries.map(async (entry) => {
+          const site = candidateByKey.get(entry.key);
+          if (!site) return entry;
+          const fingerprint = await siteFingerprint(site);
+          return blacklistedFingerprints.has(fingerprint) ? null : entry;
+        }))).filter((entry): entry is NonNullable<typeof entry> => entry !== null)
+      : [];
+    // `qualityPoolCount` is the full valid pool ledger (including sources the
+    // operator later blacklisted). `distributablePoolCount` is what root/auth
+    // may actually send. Keeping them separate stops the admin UI from
+    // reporting a selectable count that includes blocked entries.
+    report.qualityPoolAssessedCount = effectiveQualityPool ? effectivePoolEntries.length : null;
+    report.qualityPoolCount = effectiveQualityPool ? effectivePoolEntries.length : null;
+    report.distributablePoolCount = effectiveQualityPool ? distributablePoolEntries.length : null;
+    report.blockedPoolCount = effectiveQualityPool
+      ? effectivePoolEntries.length - distributablePoolEntries.length
+      : null;
+    report.qualityPoolServerVerified = effectiveQualityPool
+      ? effectivePoolEntries.filter((entry) => entry.grade === 'excellent'
+        || entry.grade === 'good'
+        || entry.grade === 'usable').length
+      : null;
+    report.qualityPoolClientFallback = effectiveQualityPool
+      ? effectivePoolEntries.filter((entry) => entry.grade === 'untestable').length
+      : null;
+
+    return c.json(report);
+  });
+
+  // ─── 搜索源质量分级调度 API ─────────────────────────────
+  app.get('/admin/quality-schedule', async (c) => {
+    if (!verifyAdmin(c.req.raw, config)) return c.json({ error: 'Unauthorized' }, 401);
+    const schedule = await loadQualitySchedule(storage, config.qualityTimezone);
+    return c.json(schedule);
+  });
+
+  app.put('/admin/quality-schedule', async (c) => {
+    if (!verifyAdmin(c.req.raw, config)) return c.json({ error: 'Unauthorized' }, 401);
+    let body: { enabled?: boolean; followAggregation?: boolean; times?: unknown; repeatDays?: number; fullRepeatDays?: number; timezone?: string };
+    try { body = await c.req.json(); } catch { return c.json({ error: 'Invalid JSON' }, 400); }
+    const schedule = await saveQualitySchedule(storage, {
+      enabled: body.enabled,
+      followAggregation: typeof body.followAggregation === 'boolean' ? body.followAggregation : undefined,
+      times: Array.isArray(body.times) ? (body.times as string[]) : undefined,
+      repeatDays: typeof body.repeatDays === 'number' ? body.repeatDays : undefined,
+      fullRepeatDays: typeof body.fullRepeatDays === 'number' ? body.fullRepeatDays : undefined,
+    }, config.qualityTimezone);
+    return c.json({ success: true, ...schedule });
+  });
+
+  // 质量分级结果（质量池 + 统计 + 实际数量 + 推荐值）
+  app.get('/admin/quality-report', async (c) => {
+    if (!verifyAdmin(c.req.raw, config)) return c.json({ error: 'Unauthorized' }, 401);
+    const [snapshot, schedule, status, quota, searchQuotaRaw, parseHealthRaw, mergedRaw] = await Promise.all([
+      loadQualitySnapshot(storage),
+      loadQualitySchedule(storage, config.qualityTimezone),
+      loadQualityStatus(storage),
+      loadSearchQuota(storage),
+      storage.get(KV_SEARCH_QUOTA_REPORT),
+      storage.get(KV_PARSE_HEALTH_REPORT),
+      storage.get(KV_MERGED_CONFIG),
+    ]);
+
+    const parseReport = (() => {
+      if (!parseHealthRaw) return null;
+      try {
+        const parsed = JSON.parse(parseHealthRaw);
+        return parsed && typeof parsed === 'object' ? parsed as Record<string, unknown> : null;
+      } catch {
+        return null;
+      }
+    })();
+    const quotaReport = (() => {
+      if (!searchQuotaRaw) return null;
+      try {
+        const parsed = JSON.parse(searchQuotaRaw);
+        return parsed && typeof parsed === 'object' ? parsed as Record<string, unknown> : null;
+      } catch {
+        return null;
+      }
+    })();
+
+    const numberOrNull = (value: unknown): number | null =>
+      typeof value === 'number' && Number.isFinite(value) ? value : null;
+    const parseLimit = numberOrNull(parseReport?.parseLimit) ?? (quota.maxParses ?? 0);
+    const parsers = numberOrNull(parseReport?.parseKept);
+    const poolKeys = qualityPoolKeysFromPool(snapshot);
+    const actualPoolEntries = snapshot?.entries.filter((entry) => poolKeys.has(entry.key)) || [];
+    const actualServerVerifiedPool = actualPoolEntries.filter((entry) => entry.grade !== 'untestable').length;
+    const actualClientFallbackPool = actualPoolEntries.filter((entry) => entry.grade === 'untestable').length;
+    const actualQualityPoolCount = snapshot ? actualPoolEntries.length : null;
+
+    // Pool membership and client-visible distribution are separate contracts:
+    // blacklist entries stay in the pool ledger but are never sent to a
+    // client. Count distributable entries from the same authoritative quality
+    // order used by root/auth, not from a possibly truncated merged config.
+    const configuredBlacklist = await loadBlacklist(storage);
+    const blacklistedFingerprints = new Set(configuredBlacklist.sites);
+    const qualityCandidateSites = await loadQualityCandidates(storage).catch(() => []);
+    const candidateByKey = new Map(qualityCandidateSites.map((site) => [site.key, site]));
+    const distributablePoolEntries = snapshot
+      ? (await Promise.all(actualPoolEntries.map(async (entry) => {
+          const site = candidateByKey.get(entry.key);
+          if (!site) return entry;
+          const fingerprint = await siteFingerprint(site);
+          return blacklistedFingerprints.has(fingerprint) ? null : entry;
+        }))).filter((entry): entry is NonNullable<typeof entry> => entry !== null)
+      : [];
+    const actualDistributableCount = snapshot ? distributablePoolEntries.length : null;
+    const actualBlockedPoolCount = snapshot
+      ? actualPoolEntries.length - distributablePoolEntries.length
+      : null;
+    const actualSearchableCount = actualDistributableCount ?? numberOrNull(quotaReport?.searchable);
+    const actual = {
+      searchable: actualSearchableCount,
+      parsers,
+      parserLimit: parseLimit,
+      // `assessedSourceCount` is the full searchable set included in grading;
+      // `qualityPoolCount` is the full valid pool ledger, while
+      // `distributablePoolCount` is what root/auth may actually send.
+      assessedSourceCount: snapshot?.total ?? null,
+      qualityPoolAssessedCount: actualQualityPoolCount,
+      qualityPoolCount: actualQualityPoolCount,
+      distributablePoolCount: actualDistributableCount,
+      blockedPoolCount: actualBlockedPoolCount,
+      serverVerifiedPool: snapshot ? actualServerVerifiedPool : null,
+      clientFallbackPool: snapshot ? actualClientFallbackPool : null,
+      testable: snapshot?.coverage?.testable ?? null,
+      probed: snapshot?.coverage?.probed ?? null,
+      notProbed: snapshot?.coverage?.notProbed ?? null,
+      untestable: snapshot?.coverage?.untestable ?? null,
+    };
+
+    // 推荐解析器上限：客户端启动时会串行初始化解析器，保留 3 个已足够；
+    // 健康解析器不足 3 个时按实际数量推荐，避免用户填一个永远取不满的值。
+    const recommendedMaxParses = parsers !== null && parsers > 0
+      ? Math.max(1, Math.min(3, parsers))
+      : (snapshot?.recommendedMaxParses ?? 3);
+
+    return c.json({
+      snapshot,
+      schedule,
+      status,
+      actual,
+      recommendedMaxSearchable: 0,
+      recommendedMaxParses,
+    });
+  });
+
+  app.get('/admin/quality-status', async (c) => {
+    if (!verifyAdmin(c.req.raw, config)) return c.json({ error: 'Unauthorized' }, 401);
+    const [snapshot, schedule, status] = await Promise.all([
+      loadQualitySnapshot(storage),
+      loadQualitySchedule(storage, config.qualityTimezone),
+      loadQualityStatus(storage),
+    ]);
+    return c.json({ snapshot, schedule, status, poolHealth: getQualityPoolHealth(snapshot) });
+  });
+
+  // 立即执行质量分级。请求只负责启动后台任务，完整结果通过状态接口轮询。
+  app.post('/admin/quality/run', async (c) => {
+    if (!verifyAdmin(c.req.raw, config)) return c.json({ error: 'Unauthorized' }, 401);
+    if (!deps.triggerQuality) {
+      return c.json({ error: 'Quality grading is not available in this runtime' }, 501);
+    }
+    const modeRaw = c.req.query('mode') || 'candidate';
+    if (modeRaw !== 'candidate' && modeRaw !== 'full') {
+      return c.json({ error: 'Invalid mode; expected candidate or full' }, 400);
+    }
+    const mode: SearchQualityRunMode = modeRaw;
+    const status = await loadQualityStatus(storage);
+    const startedAt = status.startedAt ? Date.parse(status.startedAt) : Number.NaN;
+    const staleRunning = status.state === 'running'
+      && (!Number.isFinite(startedAt) || Date.now() - startedAt > 30 * 60 * 1000);
+    if (status.state === 'running' && !staleRunning) {
+      return c.json({ success: true, alreadyRunning: true, status });
+    }
+    const resuming = staleRunning;
+    const runningStatus = await updateQualityStatus(storage, resuming
+      ? {
+          state: 'running',
+          mode: status.mode || mode,
+          startedAt: new Date().toISOString(),
+          finishedAt: undefined,
+          total: status.total || 0,
+          error: undefined,
+        }
+      : {
+          state: 'running',
+          mode,
+          startedAt: new Date().toISOString(),
+          finishedAt: undefined,
+          processed: 0,
+          cursor: 0,
+          total: 0,
+          error: undefined,
+        });
+    const task = deps.triggerQuality(resuming ? (status.mode || mode) : mode).catch(async (err: unknown) => {
+      const message = err instanceof Error ? err.message : String(err);
+      await updateQualityStatus(storage, { state: 'error', error: message, finishedAt: new Date().toISOString() });
+    });
+    let hasCtx = false;
+    try {
+      if (c.executionCtx) hasCtx = true;
+    } catch {
+      // Hono throws when accessed outside a Worker runtime.
+    }
+    if (hasCtx) c.executionCtx.waitUntil(task);
+    else void task;
+    return c.json({
+      success: true,
+      mode: resuming ? (status.mode || mode) : mode,
+      resumed: resuming,
+      staleRecovered: resuming,
+      status: runningStatus,
+    });
+  });
+  // 报告精简版（dashboard 无需鉴权）
+  app.get('/search-quota/summary', async (c) => {
+    const raw = await storage.get(KV_SEARCH_QUOTA_REPORT);
+    if (!raw) return c.json({ enabled: false });
+    try {
+      const report = JSON.parse(raw) as Record<string, unknown>;
+      const quota = await loadSearchQuota(storage);
+      return c.json({ enabled: true, ...report, maxQuickSearch: quota.maxQuickSearch, startupSiteLimit: quota.startupSiteLimit ?? 0, maxParses: quota.maxParses, autoLimit: quota.autoLimit, blockedCount: (quota.blockedKeys || []).length });
+    } catch {
+      return c.json({ enabled: false });
+    }
+  });
+
+  // ─── 客户端鉴权与源分发管理 API ───────────────────────────
+  // 鉴权码只控制“下发哪些源”，不处理任何网盘凭证。
+  async function handleGetClientDistribution(c: any) {
+    if (!verifyAdmin(c.req.raw, config)) return c.json({ error: 'Unauthorized' }, 401);
+    return c.json(await loadClientDistribution(storage));
+  }
+
+  async function handlePutClientDistribution(c: any) {
+    if (!verifyAdmin(c.req.raw, config)) return c.json({ error: 'Unauthorized' }, 401);
+
+    let body: Partial<ClientDistributionConfig>;
+    try {
+      body = await c.req.json();
+    } catch {
+      return c.json({ error: 'Invalid JSON' }, 400);
+    }
+
+    const authCodes: ClientAuthCode[] = [];
+    const seenCodes = new Set<string>();
+    if (body.authCodes !== undefined) {
+      if (!Array.isArray(body.authCodes)) return c.json({ error: 'authCodes must be an array' }, 400);
+      for (const raw of body.authCodes) {
+        if (!raw || typeof raw !== 'object') return c.json({ error: 'authCodes entries must be objects' }, 400);
+        const code = createClientAuthCode(raw as Partial<ClientAuthCode>);
+        if (!/^[A-Za-z0-9_-]{1,64}$/.test(code.code)) {
+          return c.json({ error: 'Each auth code must be 1-64 letters, numbers, underscores or hyphens' }, 400);
+        }
+        if (code.sourceMode === 'custom' && code.selectedKeys.length === 0) {
+          return c.json({ error: 'Custom source mode requires at least one selected key' }, 400);
+        }
+        if (seenCodes.has(code.code)) return c.json({ error: 'Auth codes must be unique' }, 400);
+        seenCodes.add(code.code);
+        authCodes.push(code);
+      }
+    }
+
+    const candidate = normalizeClientDistributionConfig({
+      requireAuth: body.requireAuth === true,
+      authCodes,
+    });
+    if (candidate.requireAuth && !candidate.authCodes.some((item) => item.enabled)) {
+      return c.json({ error: 'At least one enabled auth code is required when requireAuth is enabled' }, 400);
+    }
+
+    let saved: ClientDistributionConfig;
+    try {
+      saved = await saveClientDistribution(storage, candidate);
+    } catch (error: unknown) {
+      const message = error instanceof Error ? error.message : String(error);
+      logger.warn('routes', `Client distribution save failed: ${message}`);
+      return c.json({ error: 'Failed to persist client distribution.', code: 'client_distribution_save_failed' }, 500);
+    }
+    await markOutputDirty();
+    return c.json({ success: true, ...saved });
+  }
+
+  app.get('/admin/client-distribution', handleGetClientDistribution);
+  app.put('/admin/client-distribution', handlePutClientDistribution);
+
+  app.put('/admin/client-distribution/auth-codes/:id', async (c) => {
+    if (!verifyAdmin(c.req.raw, config)) return c.json({ error: 'Unauthorized' }, 401);
+    const targetId = c.req.param('id').trim();
+    if (!targetId) return c.json({ error: 'Auth code id is required' }, 400);
+    let raw: Record<string, unknown>;
+    try {
+      const body = await c.req.json();
+      if (!body || typeof body !== 'object' || Array.isArray(body)) return c.json({ error: 'Auth code must be an object' }, 400);
+      raw = body as Record<string, unknown>;
+    } catch { return c.json({ error: 'Invalid JSON' }, 400); }
+    const requestedCode = typeof raw.code === 'string' ? raw.code.trim() : '';
+    if (!/^[A-Za-z0-9_-]{1,64}$/.test(requestedCode)) {
+      return c.json({ error: 'Each auth code must be 1-64 letters, numbers, underscores or hyphens' }, 400);
+    }
+    const current = await loadClientDistribution(storage);
+    const item = createClientAuthCode({ ...(raw as Partial<ClientAuthCode>), id: targetId, code: requestedCode });
+    if (item.sourceMode === 'custom' && item.selectedKeys.length === 0) return c.json({ error: 'Custom source mode requires at least one selected key' }, 400);
+    if (current.authCodes.some((entry) => entry.id !== targetId && entry.code === item.code)) return c.json({ error: 'Auth codes must be unique' }, 400);
+    const existingIndex = current.authCodes.findIndex((entry) => entry.id === targetId);
+    const authCodes = current.authCodes.slice();
+    if (existingIndex >= 0) authCodes[existingIndex] = item;
+    else authCodes.push(item);
+    const candidate = normalizeClientDistributionConfig({ requireAuth: current.requireAuth, authCodes });
+    if (candidate.requireAuth && !candidate.authCodes.some((entry) => entry.enabled)) return c.json({ error: 'At least one enabled auth code is required when requireAuth is enabled' }, 400);
+    let saved: ClientDistributionConfig;
+    try {
+      saved = await saveClientDistribution(storage, candidate);
+    } catch (error: unknown) {
+      const message = error instanceof Error ? error.message : String(error);
+      logger.warn('routes', `Client auth code save failed: ${message}`);
+      return c.json({ error: 'Failed to persist auth code.', code: 'client_auth_code_save_failed' }, 500);
+    }
+    await markOutputDirty();
+    return c.json({ success: true, ...saved });
+  });
+  // ─── 背景设置公共接口（必须放在 /api/:key 之前以避免路由拦截） ────────
+  app.get('/api/bg-settings', async (c) => {
+    const raw = await storage.get(KV_BG_SETTINGS);
+    if (!raw) return c.json({ type: 'default' });
+    try {
+      return c.json(JSON.parse(raw));
+    } catch {
+      return c.json({ type: 'default' });
+    }
+  });
+
+  // ─── MacCMS API 代理（CF 版 + 本地版）──────────────────────
+  if (config.workerBaseUrl || config.localBaseUrl) {
+    const handleMacCMSApi = async (c: any) => {
+      const baseUrl = await resolveBaseUrl(c);
+      if (baseUrl instanceof Response) return baseUrl;
+      const authResolved = await resolveOrRejectClientContext(c, baseUrl);
+      if (authResolved.response) return authResolved.response;
+      const authContext = authResolved.context!;
+      const key = c.req.param('key');
+      const raw = await storage.get(KV_MACCMS_SOURCES);
+      const sources: MacCMSSourceEntry[] = raw ? JSON.parse(raw) : [];
+      const source = sources.find((s) => s.key === key);
+
+      if (!source) {
+        return c.json({ error: 'Unknown MacCMS source' }, 404);
+      }
+
+      const targetUrl = new URL(source.api);
+      const reqUrl = new URL(c.req.url);
+      reqUrl.searchParams.forEach((v, k) => targetUrl.searchParams.set(k, v));
+
+      // 构造候选请求链：本地模式下优先走 edge（Vercel → CF），兜底直连
+      const attempts: { label: string; url: string; headers: Record<string, string> }[] = [];
+
+      if (!config.workerBaseUrl) {
+        const edgeRaw = await storage.get(KV_EDGE_PROXIES);
+        if (edgeRaw) {
+          const edge: EdgeProxyConfig = JSON.parse(edgeRaw);
+          const encoded = encodeURIComponent(targetUrl.toString());
+          if (edge.vercel) {
+            attempts.push({
+              label: 'vercel',
+              url: `${edge.vercel.replace(/\/$/, '')}/api/proxy?url=${encoded}`,
+              headers: {},
+            });
+          }
+          if (edge.cf) {
+            attempts.push({
+              label: 'cf',
+              url: `${edge.cf.replace(/\/$/, '')}/fetch-proxy?url=${encoded}`,
+              headers: config.adminToken ? { Authorization: `Bearer ${config.adminToken}` } : {},
+            });
+          }
+        }
+      }
+
+      attempts.push({ label: 'direct', url: targetUrl.toString(), headers: {} });
+
+      let lastError = '';
+      for (const { label, url, headers } of attempts) {
+        try {
+          const resp = await fetch(url, {
+            headers: { 'User-Agent': 'okhttp/3.12.0', ...headers },
+            signal: AbortSignal.timeout(8000),
+          });
+          if (!resp.ok) {
+            lastError = `upstream ${resp.status}`;
+            console.log(`[maccms-proxy] ${key} via ${label} fail: ${lastError}`);
+            continue;
+          }
+          const data = await resp.json();
+          console.log(`[maccms-proxy] ${key} via ${label} ok`);
+          return c.json(data, 200, {
+            'Access-Control-Allow-Origin': '*',
+            'Cache-Control': 'public, max-age=300',
+          });
+        } catch (error: unknown) {
+          lastError = error instanceof Error ? error.message : String(error);
+          console.log(`[maccms-proxy] ${key} via ${label} fail: ${lastError}`);
+        }
+      }
+
+      return c.json({ error: lastError || 'All proxies failed' }, 502);
+    };
+    app.all('/api/:key', handleMacCMSApi);
+    app.all('/auth/:code/api/:key', handleMacCMSApi);
+  }
+
+  // ─── JAR 代理 ─────────────────────────────────────────
+  if (config.workerBaseUrl) {
+    // CF 版：用 CF Cache + KV 二进制缓存
+    const handleCfJar = async (c: any) => {
+      const baseUrl = await resolveBaseUrl(c);
+      if (baseUrl instanceof Response) return baseUrl;
+      const authResolved = await resolveOrRejectClientContext(c, baseUrl);
+      if (authResolved.response) return authResolved.response;
+      const rawKey = c.req.param('key');
+      const key = normalizeJarRequestKey(rawKey);
+
+      // 1. 查 CF Cache
+      const cache = (caches as any).default as Cache;
+      const cacheKey = new Request(c.req.url);
+      const cached = await cache.match(cacheKey);
+      if (cached) {
+        c.executionCtx.waitUntil(markJarReady(storage, key));
+        return cached;
+      }
+
+      const ttl = isMd5Key(key) ? 86400 : 21600; // MD5 key → 24h, URL hash → 6h
+      const binaryHeaders = {
+        'Content-Type': 'application/octet-stream',
+        'Cache-Control': `public, max-age=${ttl}`,
+        'Access-Control-Allow-Origin': '*',
+      };
+
+      // 2. 优先读 KV 预缓存二进制。聚合阶段已预写入时，客户端无需等待慢上游。
+      const binBase64 = await storage.get('jar_bin:' + key);
+      if (binBase64) {
+        const binary = base64ToUint8Array(binBase64);
+        const response = new Response(binary, { headers: binaryHeaders });
+        c.executionCtx.waitUntil(Promise.all([
+          cache.put(cacheKey, response.clone()),
+          markJarReady(storage, key),
+        ]).then(() => undefined));
+        return response;
+      }
+
+      // 3. 查 KV 原始 URL
+      const originalUrl = await lookupJarUrl(key, storage);
+      if (!originalUrl) {
+        return c.json({ error: 'Unknown JAR key' }, 404);
+      }
+
+      // 4. 回源必须带超时，避免上游卡住整个客户端启动。
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 7000);
+      try {
+        const resp = await fetch(originalUrl, {
+          headers: { 'User-Agent': 'okhttp/3.12.0' },
+          signal: controller.signal,
+        });
+
+        if (resp.ok) {
+          const response = new Response(resp.body, { headers: binaryHeaders });
+          c.executionCtx.waitUntil(Promise.all([
+            cache.put(cacheKey, response.clone()),
+            markJarReady(storage, key),
+          ]).then(() => undefined));
+          return response;
+        }
+
+        console.log(`[jar-proxy] Origin returned ${resp.status} for ${key}`);
+      } catch (error: unknown) {
+        console.log(`[jar-proxy] Origin fetch error for ${key}: ${error instanceof Error ? error.message : error}`);
+      } finally {
+        clearTimeout(timer);
+      }
+
+      return c.json({ error: 'JAR unavailable from origin and no binary cache' }, 502);
+    };
+    app.get('/jar/:key', handleCfJar);
+    app.get('/auth/:code/jar/:key', handleCfJar);
+  } else if (config.localBaseUrl) {
+    // Node.js 版：文件缓存 + 流式透传。不要先 await arrayBuffer，否则 4MB JAR
+    // 会等到完整下载完才向 TVBox 发首包；缓存写入放到后台完成。
+    const fs = require('fs');
+    const pathMod = require('path');
+    const jarCacheDir = pathMod.resolve(process.env.DATA_DIR || pathMod.join(process.cwd(), 'data'), 'jars');
+    if (!fs.existsSync(jarCacheDir)) fs.mkdirSync(jarCacheDir, { recursive: true });
+
+    // 过期缓存可先返回、后台刷新。Render 保活实例上可避免每轮 TTL 到期后
+    // 用户再次等待完整 JAR 下载。
+    const backgroundRefreshes = new Map<string, Promise<void>>();
+    function refreshJarInBackground(key: string, originalUrl: string, cachePath: string): void {
+      if (backgroundRefreshes.has(key)) return;
+      const task = (async () => {
+        const resp = await fetch(originalUrl, {
+          headers: { 'User-Agent': 'okhttp/3.12.0' },
+        });
+        if (!resp.ok) throw new Error('HTTP ' + resp.status);
+        const buffer = Buffer.from(await resp.arrayBuffer());
+        const tmpPath = cachePath + '.tmp';
+        fs.writeFileSync(tmpPath, buffer);
+        fs.renameSync(tmpPath, cachePath);
+        console.log('[jar-proxy] Refreshed ' + key + '.jar (' + (buffer.length / 1024).toFixed(1) + ' KB)');
+      })()
+        .catch((error: unknown) => {
+          console.log('[jar-proxy] Background refresh error for ' + key + ': ' + (error instanceof Error ? error.message : error));
+        })
+        .finally(() => backgroundRefreshes.delete(key));
+      backgroundRefreshes.set(key, task);
+    }
+
+    const handleNodeJar = async (c: any) => {
+      const baseUrl = await resolveBaseUrl(c);
+      if (baseUrl instanceof Response) return baseUrl;
+      const authResolved = await resolveOrRejectClientContext(c, baseUrl);
+      if (authResolved.response) return authResolved.response;
+      const rawKey = c.req.param('key');
+      const key = normalizeJarRequestKey(rawKey);
+
+      const cachePath = pathMod.join(jarCacheDir, `${key}.jar`);
+      const ttl = isMd5Key(key) ? 86400_000 : 21600_000;
+      const cacheHeaders = {
+        'Content-Type': 'application/octet-stream',
+        'Cache-Control': `public, max-age=${ttl / 1000}`,
+        'Access-Control-Allow-Origin': '*',
+      };
+
+      // 文件缓存命中无需先查远端映射。启动预热/上一次请求写入后，这里直接
+      // 返回本地字节，并异步补齐就绪索引。
+      if (fs.existsSync(cachePath)) {
+        const stat = fs.statSync(cachePath);
+        const data = fs.readFileSync(cachePath);
+        void markJarReady(storage, key).catch(() => {});
+        if (Date.now() - stat.mtimeMs >= ttl) {
+          void lookupJarUrl(key, storage).then((originalUrl) => {
+            if (originalUrl) refreshJarInBackground(key, originalUrl, cachePath);
+          });
+        }
+        return new Response(data, { headers: cacheHeaders });
+      }
+
+      const originalUrl = await lookupJarUrl(key, storage);
+      if (!originalUrl) {
+        return c.json({ error: 'Unknown JAR key' }, 404);
+      }
+
+      try {
+        const resp = await fetch(originalUrl, {
+          headers: { 'User-Agent': 'okhttp/3.12.0' },
+        });
+        if (!resp.ok) {
+          console.log(`[jar-proxy] Origin returned ${resp.status} for ${key}`);
+        } else if (resp.body) {
+          // 用 tee 分出一条流给客户端、另一条流后台写缓存，避免重复请求上游。
+          const [clientBody, cacheBody] = resp.body.tee();
+          void (async () => {
+            try {
+              const reader = cacheBody.getReader();
+              const chunks: Uint8Array[] = [];
+              while (true) {
+                const { done, value } = await reader.read();
+                if (done) break;
+                if (value) chunks.push(value);
+              }
+              const buffer = Buffer.concat(chunks.map(chunk => Buffer.from(chunk)));
+              const tmpPath = pathMod.join(jarCacheDir, key + '.jar.tmp');
+              const targetPath = pathMod.join(jarCacheDir, key + '.jar');
+              fs.writeFileSync(tmpPath, buffer);
+              fs.renameSync(tmpPath, targetPath);
+              await markJarReady(storage, key);
+              console.log('[jar-proxy] Cached ' + key + '.jar (' + (buffer.length / 1024).toFixed(1) + ' KB)');
+            } catch (error: unknown) {
+              console.log('[jar-proxy] Cache write error for ' + key + ': ' + (error instanceof Error ? error.message : error));
+            }
+          })();
+          return new Response(clientBody, { headers: cacheHeaders });
+        }
+      } catch (error: unknown) {
+        console.log(`[jar-proxy] Origin fetch error for ${key}: ${error instanceof Error ? error.message : error}`);
+      }
+
+      // 上游暂时失败时，过期文件仍可作为可用兜底。
+      if (fs.existsSync(cachePath)) {
+        const data = fs.readFileSync(cachePath);
+        void markJarReady(storage, key).catch(() => {});
+        return new Response(data, { headers: cacheHeaders });
+      }
+
+      return c.json({ error: 'JAR unavailable from origin' }, 502);
+    };
+    app.get('/jar/:key', handleNodeJar);
+    app.get('/auth/:code/jar/:key', handleNodeJar);
+  }
+
+  // ─── 直播源代理（CF / Node-Render 通用）────────────────
+  {
+    const emptyLiveSourceResponse = (state: string, headers: Record<string, string> = {}) => new Response('', {
+      status: 200,
+      headers: {
+        'Content-Type': 'text/plain; charset=utf-8',
+        'Cache-Control': 'no-store',
+        'Access-Control-Allow-Origin': '*',
+        'X-Live-Source-State': state,
+        ...headers,
+      },
+    });
+    const LIVE_SOURCE_FILTER_VERSION = 2;
+
+    /**
+     * 分离模式下发的 /live/<key> 只读聚合阶段预构建文本。
+     * 运行时绝不回源探测：上游抖动不能在客户端表现为 404/502 或数秒等待；
+     * 缺失、失效或未就绪的入口统一返回 200 空文本，由应用端快速跳过。
+     */
+    const handleLiveSource = async (c: any) => {
+      const baseUrl = await resolveBaseUrl(c);
+      if (baseUrl instanceof Response) return baseUrl;
+      const authResolved = await resolveOrRejectClientContext(c, baseUrl);
+      if (authResolved.response) return authResolved.response;
+      const authContext = authResolved.context!;
+      const key = c.req.param('key');
+      const isCfRuntime = !!config.workerBaseUrl && typeof caches !== 'undefined';
+      const cache = isCfRuntime ? (caches as any).default as Cache : null;
+      // Keep cache version independent of client auth prefixes; cache the root form only.
+      // Cache keys include the manifest revision so a source that becomes blocked or
+      // loses its prebuilt text cannot be served from an older cache entry.
+      const manifest = parseLiveProxyManifest(await storage.get(KV_LIVE_PROXY_MANIFEST));
+      const manifestEntry = manifest?.entries.find((item) => item.key === key);
+      const canDistributeManifestEntry = Boolean(manifestEntry && isLiveProxyEntryDistributable(manifestEntry));
+      const manifestRevision = manifest
+        ? `${manifest.version}:${manifestEntry?.checkedAt || manifest.signature || 'none'}`
+        : 'none';
+      // 测速表变化会推动统一输出重建并更新 runtime 版本；把它与清单修订号一起
+      // 放入缓存键，确保成功/失败状态变化后不会继续命中旧的已筛文本。
+      const runtimeRevision = (await storage.get(KV_LIVE_RUNTIME_TXT_VERSION)) || 'none';
+      const cacheRevision = `filter-${LIVE_SOURCE_FILTER_VERSION}:${runtimeRevision}:${manifestRevision}`;
+      const cacheKey = cache
+        ? new Request(`https://live-cache.internal/live/${encodeURIComponent(key)}?v=${encodeURIComponent(cacheRevision)}`)
+        : null;
+      if (!canDistributeManifestEntry) {
+        // Manifest 是唯一资格来源：即使 KV 中残留旧 live:<key>/live_txt:<key>，
+        // 已裁剪、未就绪或已被否决的 key 也绝不能继续下发。
+        if (cacheKey) await cache!.delete(cacheKey);
+        return emptyLiveSourceResponse(manifestEntry ? 'unavailable' : 'missing');
+      }
+      const cached = cacheKey ? await cache!.match(cacheKey) : undefined;
+      if (cached) {
+        const cachedText = await cached.clone().text();
+        const headers = new Headers(cached.headers);
+        headers.delete('content-length');
+        headers.delete('content-encoding');
+        headers.set('Cache-Control', 'no-store');
+        headers.set('X-Live-Source-Cache', 'hit');
+        // 缓存内容始终是已筛选文本；鉴权前缀只在返回客户端的最后一步添加。
+        return new Response(applyAuthPrefixToProxyUrls(cachedText, authContext), { status: 200, headers });
+      }
+
+      const source = await lookupLiveSource(key, storage);
+      if (!source || isBlockedLiveSource(source)) {
+        if (source && isBlockedLiveSource(source)) {
+          if (cacheKey) await cache!.delete(cacheKey);
+          await removeLiveProxyEntry(key, storage);
+        }
+        return emptyLiveSourceResponse(source ? 'blocked' : 'missing');
+      }
+
+      const prebuilt = await storage.get(`${KV_LIVE_TEXT_PREFIX}${key}`);
+      if (!prebuilt || !prebuilt.trim() || !prebuilt.includes('#genre#')) {
+        // 聚合阶段尚未准备好文本的入口不可下发；不回源、不报错，避免污染客户端体验。
+        if (cacheKey) await cache!.delete(cacheKey);
+        return emptyLiveSourceResponse('unavailable');
+      }
+
+      // 单源预构建文本只是候选池，不能直接下发。它与 /live 使用同一套
+      // 当前 probeVersion、验真优先、后备保护、失败剔除、质量排序和条数上限。
+      const distribution = await loadLiveDistribution(storage);
+      const channelLimit = toLiveDistributionPolicy(distribution).maxUrlsPerChannel;
+      const verifiedGroups = applyChannelSpeedToGroups(
+        parseLiveGroupsFromTxt(prebuilt),
+        await loadChannelSpeedMap(storage),
+        undefined,
+        channelLimit,
+        {
+          requirePlaybackVerification: true,
+        },
+      );
+      const verifiedText = verifiedGroups.length > 0
+        ? formatLiveGroupsAsTxt(verifiedGroups, channelLimit)
+        : '';
+      if (!verifiedText.trim() || !verifiedText.includes('#genre#')) {
+        if (cache && cacheKey) {
+          const cacheableEmpty = new Response('', {
+            status: 200,
+            headers: {
+              'Content-Type': 'text/plain; charset=utf-8',
+              'Cache-Control': 'public, max-age=60',
+              'Access-Control-Allow-Origin': '*',
+              'X-Live-Source-Filtered': '1',
+              'X-Live-Source-Prebuild': '1',
+              'X-Live-Source-State': 'unverified',
+            },
+          });
+          c.executionCtx.waitUntil(cache.put(cacheKey, cacheableEmpty));
+        }
+        return emptyLiveSourceResponse('unverified', {
+          'X-Live-Source-Filtered': '1',
+          'X-Live-Source-Prebuild': '1',
+        });
+      }
+
+      const cacheable = new Response(verifiedText, {
+        status: 200,
+        headers: {
+          'Content-Type': 'text/plain; charset=utf-8',
+          // 只缓存已筛选正文；版本化缓存键负责测速状态与清单变化时的失效。
+          'Cache-Control': 'public, max-age=300',
+          'Access-Control-Allow-Origin': '*',
+          'X-Live-Source-Filtered': '1',
+          'X-Live-Source-Prebuild': '1',
+          'X-Live-Source-State': 'ready',
+        },
+      });
+      if (cache && cacheKey) {
+        c.executionCtx.waitUntil(cache.put(cacheKey, cacheable.clone()));
+      }
+      const headers = new Headers(cacheable.headers);
+      headers.set('Cache-Control', 'no-store');
+      headers.set('X-Live-Source-Cache', 'miss');
+      return new Response(applyAuthPrefixToProxyUrls(verifiedText, authContext), {
+        status: 200,
+        headers,
+      });
+    };
+    app.get('/live/:key', handleLiveSource);
+    app.get('/lives/:key', handleLiveSource);
+    app.get('/auth/:code/live/:key', handleLiveSource);
+    app.get('/auth/:code/lives/:key', handleLiveSource);
+  }
+  // ─── 图片代理（仅 CF 版）──────────────────────────────
+  if (config.workerBaseUrl) {
+    app.get('/img/*', async (c) => {
+      // 从完整 URL 中提取原始图片地址（/img/ 之后的所有内容，含 query string）
+      const fullUrl = c.req.url;
+      const marker = '/img/';
+      const markerIdx = fullUrl.indexOf(marker);
+      const originalUrl = fullUrl.substring(markerIdx + marker.length);
+
+      if (!originalUrl.startsWith('http://') && !originalUrl.startsWith('https://')) {
+        return c.json({ error: 'Invalid image URL' }, 400);
+      }
+
+      // 1. 查 CF Cache
+      const cache = (caches as any).default as Cache;
+      const cacheKey = new Request(c.req.url);
+      const cached = await cache.match(cacheKey);
+      if (cached) return cached;
+
+      // 2. 回源拉取
+      try {
+        const resp = await fetch(originalUrl, {
+          headers: { 'User-Agent': 'okhttp/3.12.0' },
+        });
+
+        if (!resp.ok) {
+          return c.json({ error: `Origin returned ${resp.status}` }, 502);
+        }
+
+        // 3. 构建响应 + 异步写缓存
+        const contentType = resp.headers.get('Content-Type') || 'image/jpeg';
+        const response = new Response(resp.body, {
+          headers: {
+            'Content-Type': contentType,
+            'Cache-Control': `public, max-age=${IMG_PROXY_TTL}`,
+            'Access-Control-Allow-Origin': '*',
+          },
+        });
+
+        c.executionCtx.waitUntil(cache.put(cacheKey, response.clone()));
+        return response;
+      } catch (error: unknown) {
+        const msg = error instanceof Error ? error.message : String(error);
+        return c.json({ error: msg }, 502);
+      }
+    });
+  }
+
+  // ─── Live Sources Admin API ────────────────────────────
+  app.get('/admin/lives', async (c) => {
+    if (!verifyAdmin(c.req.raw, config)) {
+      return c.json({ error: 'Unauthorized' }, 401);
+    }
+    const raw = await storage.get(KV_LIVE_SOURCES);
+    const entries: LiveSourceEntry[] = raw ? JSON.parse(raw) : [];
+    return c.json(entries.filter((entry) => !isBlockedLiveSource(entry)));
+  });
+
+  app.get('/admin/lives/export', async (c) => {
+    if (!verifyAdmin(c.req.raw, config)) {
+      return c.json({ error: 'Unauthorized' }, 401);
+    }
+    const raw = await storage.get(KV_LIVE_SOURCES);
+    const entries: LiveSourceEntry[] = raw ? JSON.parse(raw) : [];
+    return c.json(createSourceBackup('live-sources', entries.filter((entry) => !isBlockedLiveSource(entry))));
+  });
+
+  app.post('/admin/lives/import', async (c) => {
+    if (!verifyAdmin(c.req.raw, config)) {
+      return c.json({ error: 'Unauthorized' }, 401);
+    }
+
+    let body: { input?: string };
+    try {
+      body = await c.req.json();
+    } catch {
+      return c.json({ error: 'Invalid JSON' }, 400);
+    }
+
+    const input = body.input?.trim();
+    if (!input) return c.json({ error: 'input is required' }, 400);
+
+    const raw = await storage.get(KV_LIVE_SOURCES);
+    const entries: LiveSourceEntry[] = raw ? JSON.parse(raw) : [];
+    const looksLikeBackup = input.startsWith('{') || input.startsWith('[');
+    const listResult = parseSourceList(input);
+    const namedInlineList = listResult.entries.some((entry) => entry.explicitName) || listResult.entries.length > 1;
+    if (namedInlineList && !looksLikeBackup) {
+      const existingUrls = new Set(entries.map((entry) => entry.url));
+      const addedSources: string[] = [];
+      let duplicates = listResult.duplicates;
+      for (const parsedEntry of listResult.entries) {
+        if (existingUrls.has(parsedEntry.url)) {
+          duplicates++;
+          continue;
+        }
+        const entry: LiveSourceEntry = { name: parsedEntry.name, url: parsedEntry.url };
+        if (isBlockedLiveSource(entry)) continue;
+        entries.push(entry);
+        existingUrls.add(entry.url);
+        addedSources.push(entry.url);
+      }
+      if (addedSources.length > 0) {
+        await storage.put(KV_LIVE_SOURCES, JSON.stringify(entries));
+        await markOutputDirty();
+      }
+      return c.json({ type: 'list', added: addedSources.length, duplicates, invalid: listResult.invalid, sources: addedSources });
+    }
+
+    let jsonText = input;
+    let remoteWasFetched = false;
+    if (/^https?:\/\//i.test(input)) {
+      try {
+        const resp = await fetch(input, {
+          headers: {
+            'Accept': 'application/json, text/plain, */*',
+            'User-Agent': 'okhttp/3.12.0',
+          },
+        });
+        if (!resp.ok) return c.json({ error: `Fetch failed: HTTP ${resp.status}` }, 502);
+        jsonText = await resp.text();
+        remoteWasFetched = true;
+      } catch (err: unknown) {
+        const msg = err instanceof Error ? err.message : String(err);
+        return c.json({ error: `Fetch failed: ${msg}` }, 502);
+      }
+    }
+
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(jsonText);
+    } catch {
+      // 单行纯 URL 既可能是直播源，也可能是历史用法中的远程 TVBox 配置。
+      // 若远程内容不是 JSON，则按直播源 URL 本身导入。
+      if (!remoteWasFetched) return c.json({ error: 'Failed to parse JSON' }, 400);
+      parsed = null;
+    }
+
+    const liveMismatch = backupTypeMismatch(parsed, 'live-sources');
+    if (liveMismatch) {
+      return c.json({ error: `Backup type mismatch: expected live-sources, got ${liveMismatch}` }, 400);
+    }
+    const backupItems = extractBackupItems(parsed, 'live-sources');
+    if (backupItems) {
+      parsed = backupItems;
+    }
+    const imported = parsed
+      ? normalizeImportedLives(parsed)
+      : (/^https?:\/\//i.test(input) ? [{ name: autoNameFromUrl(input), url: input }] : []);
+    if (imported.length === 0) {
+      return c.json({ error: 'No valid live sources found' }, 400);
+    }
+
+    const existingUrls = new Set(entries.map((entry) => entry.url));
+    const seenImportedUrls = new Set<string>();
+    const addedSources: string[] = [];
+    let duplicates = 0;
+
+    for (const entry of imported) {
+      if (existingUrls.has(entry.url) || seenImportedUrls.has(entry.url)) {
+        duplicates++;
+        continue;
+      }
+      seenImportedUrls.add(entry.url);
+      existingUrls.add(entry.url);
+      entries.push(entry);
+      addedSources.push(entry.url);
+    }
+
+    if (addedSources.length > 0) {
+      await storage.put(KV_LIVE_SOURCES, JSON.stringify(entries));
+      await markOutputDirty();
+    }
+
+    return c.json({ added: addedSources.length, duplicates, sources: addedSources });
+  });
+
+  app.post('/admin/lives', async (c) => {
+    if (!verifyAdmin(c.req.raw, config)) {
+      return c.json({ error: 'Unauthorized' }, 401);
+    }
+
+    let body: { name?: string; url?: string };
+    try {
+      body = await c.req.json();
+    } catch {
+      return c.json({ error: 'Invalid JSON' }, 400);
+    }
+
+    const url = body.url?.trim();
+    if (!url) return c.json({ error: 'URL is required' }, 400);
+
+    try {
+      new URL(url);
+    } catch {
+      return c.json({ error: 'Invalid URL format' }, 400);
+    }
+
+    const name = body.name?.trim() || autoNameFromUrl(url);
+    if (isBlockedLiveSource({ name, url })) {
+      return c.json({ error: 'This live source is blocked by policy' }, 400);
+    }
+    const raw = await storage.get(KV_LIVE_SOURCES);
+    const entries: LiveSourceEntry[] = raw ? JSON.parse(raw) : [];
+
+    if (entries.some((e) => e.url === url)) {
+      return c.json({ error: 'Live source already exists' }, 409);
+    }
+
+    entries.push({ name, url });
+    await storage.put(KV_LIVE_SOURCES, JSON.stringify(entries));
+    await markOutputDirty();
+
+    return c.json({ success: true });
+  });
+
+  app.delete('/admin/lives', async (c) => {
+    if (!verifyAdmin(c.req.raw, config)) {
+      return c.json({ error: 'Unauthorized' }, 401);
+    }
+
+    let body: { url?: string };
+    try {
+      body = await c.req.json();
+    } catch {
+      return c.json({ error: 'Invalid JSON' }, 400);
+    }
+
+    const url = body.url?.trim();
+    if (!url) return c.json({ error: 'URL is required' }, 400);
+
+    const raw = await storage.get(KV_LIVE_SOURCES);
+    const entries: LiveSourceEntry[] = raw ? JSON.parse(raw) : [];
+    const filtered = entries.filter((e) => e.url !== url);
+    await storage.put(KV_LIVE_SOURCES, JSON.stringify(filtered));
+    await markOutputDirty();
+
+    return c.json({ success: true });
+  });
+
+  app.put('/admin/lives', async (c) => {
+    if (!verifyAdmin(c.req.raw, config)) {
+      return c.json({ error: 'Unauthorized' }, 401);
+    }
+
+    let body: { oldUrl?: string; name?: string; url?: string };
+    try {
+      body = await c.req.json();
+    } catch {
+      return c.json({ error: 'Invalid JSON' }, 400);
+    }
+
+    const oldUrl = body.oldUrl?.trim();
+    if (!oldUrl) return c.json({ error: 'Old URL is required' }, 400);
+
+    const url = body.url?.trim();
+    if (!url) return c.json({ error: 'URL is required' }, 400);
+
+    try {
+      new URL(url);
+    } catch {
+      return c.json({ error: 'Invalid URL format' }, 400);
+    }
+
+    const name = body.name?.trim() || autoNameFromUrl(url);
+    if (isBlockedLiveSource({ name, url })) {
+      return c.json({ error: 'This live source is blocked by policy' }, 400);
+    }
+    const raw = await storage.get(KV_LIVE_SOURCES);
+    const entries: LiveSourceEntry[] = raw ? JSON.parse(raw) : [];
+
+    const index = entries.findIndex((e) => e.url === oldUrl);
+    if (index === -1) {
+      return c.json({ error: 'Live source not found' }, 404);
+    }
+
+    // 确保修改后的新 URL 不与其它已有直播源的 URL 冲突
+    if (entries.some((e, idx) => idx !== index && e.url === url)) {
+      return c.json({ error: 'Live source already exists' }, 409);
+    }
+
+    const entry = entries[index];
+    entry.name = name;
+    entry.url = url;
+
+    await storage.put(KV_LIVE_SOURCES, JSON.stringify(entries));
+    await markOutputDirty();
+
+    return c.json({ success: true });
+  });
+
+  app.post('/admin/lives/toggle', async (c) => {
+    if (!verifyAdmin(c.req.raw, config)) {
+      return c.json({ error: 'Unauthorized' }, 401);
+    }
+
+    let body: { url?: string; disabled?: boolean };
+    try {
+      body = await c.req.json();
+    } catch {
+      return c.json({ error: 'Invalid JSON' }, 400);
+    }
+
+    const url = body.url?.trim();
+    if (!url) return c.json({ error: 'URL is required' }, 400);
+
+    const raw = await storage.get(KV_LIVE_SOURCES);
+    const entries: LiveSourceEntry[] = raw ? JSON.parse(raw) : [];
+    const entry = entries.find((e) => e.url === url);
+    if (!entry) return c.json({ error: 'Source not found' }, 404);
+    if (!body.disabled && isBlockedLiveSource(entry)) {
+      return c.json({ error: 'This live source is blocked by policy' }, 400);
+    }
+
+    entry.disabled = !!body.disabled;
+    await storage.put(KV_LIVE_SOURCES, JSON.stringify(entries));
+    await markOutputDirty();
+
+    return c.json({ success: true, disabled: entry.disabled });
+  });
+
+  // ─── MacCMS Admin API ─────────────────────────────────
+  app.get('/admin/maccms', async (c) => {
+    if (!verifyAdmin(c.req.raw, config)) {
+      return c.json({ error: 'Unauthorized' }, 401);
+    }
+    const raw = await storage.get(KV_MACCMS_SOURCES);
+    const sources: MacCMSSourceEntry[] = raw ? JSON.parse(raw) : [];
+    return c.json(sources);
+  });
+
+  app.get('/admin/maccms/export', async (c) => {
+    if (!verifyAdmin(c.req.raw, config)) {
+      return c.json({ error: 'Unauthorized' }, 401);
+    }
+    const raw = await storage.get(KV_MACCMS_SOURCES);
+    const sources: MacCMSSourceEntry[] = raw ? JSON.parse(raw) : [];
+    return c.json(createSourceBackup('maccms-sources', sources));
+  });
+
+  app.post('/admin/maccms/import', async (c) => {
+    if (!verifyAdmin(c.req.raw, config)) {
+      return c.json({ error: 'Unauthorized' }, 401);
+    }
+
+    let body: { input?: string };
+    try {
+      body = await c.req.json();
+    } catch {
+      return c.json({ error: 'Invalid JSON' }, 400);
+    }
+
+    const input = body.input?.trim();
+    if (!input) return c.json({ error: 'input is required' }, 400);
+
+    const raw = await storage.get(KV_MACCMS_SOURCES);
+    const sources: MacCMSSourceEntry[] = raw ? JSON.parse(raw) : [];
+    const existingKeys = new Set(sources.map((source) => source.key));
+    const existingApis = new Set(sources.map((source) => source.api));
+    const addedSources: string[] = [];
+    let duplicates = 0;
+    let invalid: unknown[] = [];
+
+    const listResult = parseSourceList(input);
+    const looksLikeBackup = input.startsWith('{') || input.startsWith('[');
+    const singleLineDirectSource = !input.includes('\n') && listResult.entries.length === 1 && listResult.invalid.length === 0 && /^https?:\/\//i.test(input);
+    const listMode = !looksLikeBackup && (input.includes('\n') || singleLineDirectSource || listResult.entries.some((entry) => entry.explicitName));
+    let imported: MacCMSSourceEntry[] = [];
+    if (listMode) {
+      invalid = listResult.invalid;
+      duplicates = listResult.duplicates;
+      const usedKeys = new Set(existingKeys);
+      for (const parsedEntry of listResult.entries) {
+        imported.push({
+          key: macCMSKeyFromUrl(parsedEntry.url, usedKeys),
+          name: parsedEntry.name,
+          api: parsedEntry.url,
+        });
+      }
+    } else {
+      let jsonText = input;
+      if (/^https?:\/\//i.test(input)) {
+        try {
+          const resp = await fetch(input, {
+            headers: {
+              'Accept': 'application/json, text/plain, */*',
+              'User-Agent': 'okhttp/3.12.0',
+            },
+          });
+          if (!resp.ok) return c.json({ error: `Fetch failed: HTTP ${resp.status}` }, 502);
+          jsonText = await resp.text();
+        } catch (err: unknown) {
+          const msg = err instanceof Error ? err.message : String(err);
+          return c.json({ error: `Fetch failed: ${msg}` }, 502);
+        }
+      }
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(jsonText);
+      } catch {
+        return c.json({ error: 'Failed to parse JSON' }, 400);
+      }
+      const mcMismatch = backupTypeMismatch(parsed, 'maccms-sources');
+      if (mcMismatch) {
+        return c.json({ error: `Backup type mismatch: expected maccms-sources, got ${mcMismatch}` }, 400);
+      }
+      const backupItems = extractBackupItems(parsed, 'maccms-sources');
+      imported = normalizeImportedMacCMS(backupItems || parsed);
+      if (imported.length === 0) {
+        return c.json({ error: 'No valid MacCMS sources found' }, 400);
+      }
+    }
+
+    for (const entry of imported) {
+      if (existingKeys.has(entry.key) || existingApis.has(entry.api)) {
+        duplicates++;
+        continue;
+      }
+      existingKeys.add(entry.key);
+      existingApis.add(entry.api);
+      sources.push(entry);
+      addedSources.push(entry.key);
+    }
+
+    if (addedSources.length > 0) {
+      await storage.put(KV_MACCMS_SOURCES, JSON.stringify(sources));
+      await markOutputDirty();
+    }
+
+    return c.json({
+      type: listMode ? 'list' : 'backup',
+      added: addedSources.length,
+      duplicates,
+      invalid,
+      sources: addedSources,
+    });
+  });
+  app.post('/admin/maccms', async (c) => {
+    if (!verifyAdmin(c.req.raw, config)) {
+      return c.json({ error: 'Unauthorized' }, 401);
+    }
+
+    let body: MacCMSSourceEntry | MacCMSSourceEntry[];
+    try {
+      body = await c.req.json();
+    } catch {
+      return c.json({ error: 'Invalid JSON' }, 400);
+    }
+
+    const newEntries = Array.isArray(body) ? body : [body];
+
+    // 验证字段
+    for (const entry of newEntries) {
+      if (!entry.key?.trim() || !entry.name?.trim() || !entry.api?.trim()) {
+        return c.json({ error: 'Each entry requires key, name, and api' }, 400);
+      }
+      try {
+        new URL(entry.api);
+      } catch {
+        return c.json({ error: `Invalid URL: ${entry.api}` }, 400);
+      }
+    }
+
+    const raw = await storage.get(KV_MACCMS_SOURCES);
+    const sources: MacCMSSourceEntry[] = raw ? JSON.parse(raw) : [];
+    const existingKeys = new Set(sources.map((s) => s.key));
+
+    let added = 0;
+    for (const entry of newEntries) {
+      if (!existingKeys.has(entry.key)) {
+        sources.push({ key: entry.key.trim(), name: entry.name.trim(), api: entry.api.trim() });
+        existingKeys.add(entry.key);
+        added++;
+      }
+    }
+
+    await storage.put(KV_MACCMS_SOURCES, JSON.stringify(sources));
+    await markOutputDirty();
+    return c.json({ success: true, added, total: sources.length });
+  });
+
+  app.delete('/admin/maccms', async (c) => {
+    if (!verifyAdmin(c.req.raw, config)) {
+      return c.json({ error: 'Unauthorized' }, 401);
+    }
+
+    let body: { key?: string };
+    try {
+      body = await c.req.json();
+    } catch {
+      return c.json({ error: 'Invalid JSON' }, 400);
+    }
+
+    const key = body.key?.trim();
+    if (!key) return c.json({ error: 'key is required' }, 400);
+
+    const raw = await storage.get(KV_MACCMS_SOURCES);
+    const sources: MacCMSSourceEntry[] = raw ? JSON.parse(raw) : [];
+    const filtered = sources.filter((s) => s.key !== key);
+    await storage.put(KV_MACCMS_SOURCES, JSON.stringify(filtered));
+    await markOutputDirty();
+
+    return c.json({ success: true });
+  });
+
+  app.put('/admin/maccms', async (c) => {
+    if (!verifyAdmin(c.req.raw, config)) {
+      return c.json({ error: 'Unauthorized' }, 401);
+    }
+
+    let body: { oldKey?: string; key?: string; name?: string; api?: string };
+    try {
+      body = await c.req.json();
+    } catch {
+      return c.json({ error: 'Invalid JSON' }, 400);
+    }
+
+    const oldKey = body.oldKey?.trim();
+    if (!oldKey) return c.json({ error: 'Old Key is required' }, 400);
+
+    const key = body.key?.trim();
+    const name = body.name?.trim();
+    const api = body.api?.trim();
+
+    if (!key || !name || !api) {
+      return c.json({ error: 'key, name, and api are required' }, 400);
+    }
+
+    try {
+      new URL(api);
+    } catch {
+      return c.json({ error: `Invalid URL: ${api}` }, 400);
+    }
+
+    const raw = await storage.get(KV_MACCMS_SOURCES);
+    const sources: MacCMSSourceEntry[] = raw ? JSON.parse(raw) : [];
+
+    const index = sources.findIndex((s) => s.key === oldKey);
+    if (index === -1) {
+      return c.json({ error: 'MacCMS Source not found' }, 404);
+    }
+
+    // 确保修改后的新 Key 不与其它已有 MacCMS 源冲突
+    if (sources.some((s, idx) => idx !== index && s.key === key)) {
+      return c.json({ error: 'MacCMS Key already exists' }, 409);
+    }
+
+    const entry = sources[index];
+    entry.key = key;
+    entry.name = name;
+    entry.api = api;
+
+    await storage.put(KV_MACCMS_SOURCES, JSON.stringify(sources));
+    await markOutputDirty();
+
+    return c.json({ success: true });
+  });
+
+  app.post('/admin/maccms/toggle', async (c) => {
+    if (!verifyAdmin(c.req.raw, config)) {
+      return c.json({ error: 'Unauthorized' }, 401);
+    }
+
+    let body: { key?: string; disabled?: boolean };
+    try {
+      body = await c.req.json();
+    } catch {
+      return c.json({ error: 'Invalid JSON' }, 400);
+    }
+
+    const key = body.key?.trim();
+    if (!key) return c.json({ error: 'key is required' }, 400);
+
+    const raw = await storage.get(KV_MACCMS_SOURCES);
+    const sources: MacCMSSourceEntry[] = raw ? JSON.parse(raw) : [];
+    const entry = sources.find((s) => s.key === key);
+    if (!entry) return c.json({ error: 'Source not found' }, 404);
+
+    entry.disabled = !!body.disabled;
+    await storage.put(KV_MACCMS_SOURCES, JSON.stringify(sources));
+    await markOutputDirty();
+
+    return c.json({ success: true, disabled: entry.disabled });
+  });
+
+  app.post('/admin/maccms/validate', async (c) => {
+    if (!verifyAdmin(c.req.raw, config)) {
+      return c.json({ error: 'Unauthorized' }, 401);
+    }
+
+    let body: { api?: string };
+    try {
+      body = await c.req.json();
+    } catch {
+      return c.json({ error: 'Invalid JSON' }, 400);
+    }
+
+    const api = body.api?.trim();
+    if (!api) return c.json({ error: 'api is required' }, 400);
+
+    const ok = await validateMacCMS(api, config.siteTimeoutMs);
+    return c.json({ api, valid: ok });
+  });
+
+  // ─── Config Editor 页面 ─────────────────────────────────
+  app.get('/admin/config-editor', (c) => {
+    return c.html(configEditorHtml);
+  });
+
+  // ─── Config Editor API ─────────────────────────────────
+  app.get('/admin/config-data', async (c) => {
+    if (!verifyAdmin(c.req.raw, config)) {
+      return c.json({ error: 'Unauthorized' }, 401);
+    }
+
+    // 管理页需要看到“所有历史源”，包括被黑名单屏蔽的源，因此列表数据以
+    // 黑名单过滤前的完整快照为主。候选资格、屏蔽状态和最终是否真实下发
+    // 分别通过 inFinal / blocked / inQualityPool 字段计算，避免把完整快照的
+    // 源数量误当成最终下发数量。
+    const full = await storage.get(KV_MERGED_CONFIG_FULL);
+    const finalRaw = await storage.get(KV_MERGED_CONFIG);
+    const listingRaw = full || finalRaw;
+    if (!listingRaw) {
+      return c.json({ sites: [], parses: [], lives: [] });
+    }
+
+    let listingParsed: TVBoxConfig;
+    let finalParsed: TVBoxConfig;
+    try {
+      listingParsed = JSON.parse(listingRaw);
+      finalParsed = finalRaw ? JSON.parse(finalRaw) : listingParsed;
+    } catch {
+      return c.json({ error: 'Config parse error' }, 500);
+    }
+
+    const blacklist = await loadBlacklist(storage);
+    const siteSet = new Set(blacklist.sites);
+    const parseSet = new Set(blacklist.parses);
+    const liveSet = new Set(blacklist.lives);
+
+    // 搜索页必须使用与搜索配额、质量池完全相同的候选集合。
+    // JS HTTP 入口参与服务端可达性/速度分级；只有确定性 unusable 不下发，
+    // timeout/transient 仍作为低优先级后备保留。
+    const qualityPool = await loadQualityPool(storage);
+    const qualityPoolHealth = getQualityPoolHealth(qualityPool);
+    const qualityEntryMap = new Map(
+      (qualityPool?.entries || []).map(entry => [entry.key, entry]),
+    );
+    const qualityRank = new Map<string, number>();
+    (qualityPool?.entries || []).forEach((entry, index) => {
+      if (!qualityRank.has(entry.key)) qualityRank.set(entry.key, index + 1);
+    });
+    const qualityPoolKeySet = qualityPoolHealth.state === 'fresh' || qualityPoolHealth.state === 'stale'
+      ? qualityPoolKeysFromPool(qualityPool)
+      : new Set<string>();
+    const mergedCandidateSites = mergeSiteObjects(
+      [...(listingParsed.sites || []), ...(finalParsed.sites || [])],
+      await loadFullCandidateSites(),
+    );
+    const finalKeys = new Set((finalParsed.sites || []).map(site => site.key));
+
+    const qualityReason = (site: TVBoxSite, blocked: boolean, inRuntimePool: boolean): string => {
+      if (blocked) return 'blocked';
+      const entry = qualityEntryMap.get(site.key);
+      if (entry?.grade === 'unusable') return 'unusable';
+      if (qualityPoolHealth.state === 'expired' || qualityPoolHealth.state === 'unavailable') {
+        return 'quality-pool-expired';
+      }
+      if (site.searchable !== 1) return 'not-searchable';
+      if (!entry) return 'not-in-quality-pool';
+      if (!inRuntimePool) return 'not-in-quality-pool';
+      return '';
+    };
+
+    // 预编译正则规则用于标记 regexBlocked。
+    const activeRegexRules = blacklist.regexRules.filter(r => r.enabled);
+    const compiledRegex: Array<{ re: RegExp; field: string }> = [];
+    for (const rule of activeRegexRules) {
+      try { compiledRegex.push({ re: new RegExp(rule.pattern, 'i'), field: rule.field }); } catch { /* skip */ }
+    }
+    const overrideSet = new Set(blacklist.regexBlockOverrides);
+    const liveOverrideSet = new Set(blacklist.regexLiveBlockOverrides);
+
+    // Build sites with fingerprint + blocked status + group.
+    const sites = [];
+    const seenSiteKeys = new Set<string>();
+    for (const site of mergedCandidateSites) {
+      if (seenSiteKeys.has(site.key)) continue;
+      seenSiteKeys.add(site.key);
+      const fp = await siteFingerprint(site);
+      const api = site.api || '';
+      let group = '其他';
+      if (api.startsWith('csp_') || api.startsWith('py_') || api.startsWith('js_')) {
+        group = api;
+      } else if (api.startsWith('http')) {
+        try { group = '远程: ' + new URL(api).hostname; } catch { group = '远程源'; }
+      }
+      const fpBlocked = siteSet.has(fp);
+      let regexBlocked = false;
+      let regexPattern = '';
+      if (!overrideSet.has(site.name || '')) {
+        for (const { re, field } of compiledRegex) {
+          const value = String((site as unknown as Record<string, unknown>)[field] || '');
+          if (re.test(value)) { regexBlocked = true; regexPattern = re.source; break; }
+        }
+      }
+      const manualBlocked = fpBlocked;
+      const blocked = manualBlocked || regexBlocked;
+      const entry = qualityEntryMap.get(site.key);
+      // Pool membership is independent of the blacklist: blocked sources stay
+      // in the ledger so the admin can unblock them without a re-aggregation.
+      const inQualityPool = site.searchable === 1 && qualityPoolKeySet.has(site.key) && !!entry;
+      const inRuntimePool = !blocked && inQualityPool;
+      const inFinal = finalKeys.has(site.key) || inRuntimePool;
+      const sourceCategory = classifySearchSource(site);
+      const isJs = sourceCategory === 'js';
+      const isJar = sourceCategory === 'jar';
+      sites.push({
+        ...site,
+        fingerprint: fp,
+        blocked,
+        manualBlocked,
+        regexBlocked,
+        regexPattern,
+        group,
+        inFinal,
+        sourceCategory,
+        isJs,
+        isJar,
+        inQualityPool,
+        qualityRank: qualityRank.get(site.key) ?? null,
+        qualityScore: entry?.qualityScore ?? (entry ? qualityScoreForEntry(entry) : null),
+        qualityConfidence: entry?.qualityConfidence ?? null,
+        qualityGrade: entry?.grade ?? null,
+        qualityUpdatedAt: qualityPool?.updatedAt ?? null,
+        qualityReason: inQualityPool ? undefined : qualityReason(site, blocked, inRuntimePool),
+      });
+    }
+
+    const parses = (listingParsed.parses || []).map(p => ({
+      ...p,
+      blocked: parseSet.has(p.url),
+    }));
+
+    const lives = (listingParsed.lives || []).map(l => {
+      const url = l.url || l.api || '';
+      const manualBlocked = !!url && liveSet.has(url);
+      let regexBlocked = false;
+      let regexPattern = '';
+      if (!liveOverrideSet.has(url)) {
+        for (const { re, field } of compiledRegex) {
+          const value = field === 'api'
+            ? (l.api || l.url || '')
+            : (field === 'name' ? (l.name || '') : '');
+          if (value && re.test(value)) {
+            regexBlocked = true;
+            regexPattern = re.source;
+            break;
+          }
+        }
+      }
+      return {
+        ...l,
+        blocked: manualBlocked || regexBlocked,
+        manualBlocked,
+        regexBlocked,
+        regexPattern,
+      };
+    });
+
+    const siteByKey = new Map(sites.map(site => [site.key, site]));
+    // Preserve the persisted quality order. This is the single source order
+    // used by both simple total limits and per-category limits.
+    const qualityPoolKeys = (qualityPool?.entries || [])
+      .filter(entry => siteByKey.get(entry.key)?.inQualityPool === true)
+      .map(entry => entry.key);
+    // The selectable/distributable set is the pool minus explicit blacklist
+    // entries. Keep both keys and category counts so the UI never derives one
+    // contract from the other.
+    const distributablePoolKeys = qualityPoolKeys.filter(key => siteByKey.get(key)?.blocked !== true);
+    const searchableKeys = sites
+      .filter(site => site.inFinal && !site.blocked && site.searchable === 1)
+      .map(site => site.key);
+    const searchableCategoryCounts: Record<string, number> = {};
+    const qualityPoolCategoryCounts: Record<string, number> = {};
+    const distributablePoolCategoryCounts: Record<string, number> = {};
+    const distributableCategoryCounts: Record<string, number> = {};
+    for (const category of SEARCH_SOURCE_CATEGORIES) {
+      searchableCategoryCounts[category] = 0;
+      qualityPoolCategoryCounts[category] = 0;
+      distributablePoolCategoryCounts[category] = 0;
+      distributableCategoryCounts[category] = 0;
+    }
+    for (const site of sites) {
+      if (site.inQualityPool !== true) continue;
+      const category = site.sourceCategory || 'other';
+      qualityPoolCategoryCounts[category] = (qualityPoolCategoryCounts[category] || 0) + 1;
+      if (!site.blocked) {
+        distributablePoolCategoryCounts[category] = (distributablePoolCategoryCounts[category] || 0) + 1;
+      }
+    }
+    for (const site of sites) {
+      if (!site.inFinal || site.blocked) continue;
+      const category = site.sourceCategory || 'other';
+      // 类型限制作用于全部可下发站点；JAR/扩展即使不可搜索也必须计入，
+      // 否则前端会显示 0 个可用，但服务端仍可能保留它们。
+      distributableCategoryCounts[category] = (distributableCategoryCounts[category] || 0) + 1;
+      if (site.searchable !== 1) continue;
+      searchableCategoryCounts[category] = (searchableCategoryCounts[category] || 0) + 1;
+    }
+
+    return c.json({
+      sites,
+      parses,
+      lives,
+      searchQuality: {
+        qualityPoolCount: qualityPoolKeys.length,
+        distributablePoolCount: distributablePoolKeys.length,
+        blockedPoolCount: qualityPoolKeys.length - distributablePoolKeys.length,
+        searchableCount: searchableKeys.length,
+        assessedSourceCount: qualityPool?.total ?? 0,
+        qualityPoolHealth,
+        qualityPoolKeys,
+        distributablePoolKeys,
+        qualityPoolCategoryCounts,
+        distributablePoolCategoryCounts,
+        searchableCategoryCounts,
+        distributableCategoryCounts,
+      },
+    });
+  });
+
+  app.post('/admin/blacklist', async (c) => {
+    if (!verifyAdmin(c.req.raw, config)) {
+      return c.json({ error: 'Unauthorized' }, 401);
+    }
+
+    let body: { type?: string; id?: string };
+    try {
+      body = await c.req.json();
+    } catch {
+      return c.json({ error: 'Invalid JSON' }, 400);
+    }
+
+    const { type, id } = body;
+    if (!type || !id) return c.json({ error: 'type and id are required' }, 400);
+    if (!['sites', 'parses', 'lives'].includes(type)) {
+      return c.json({ error: 'type must be sites, parses, or lives' }, 400);
+    }
+
+    const blacklist = await loadBlacklist(storage);
+    const list = blacklist[type as keyof typeof blacklist] as string[];
+    if (!list.includes(id)) {
+      list.push(id);
+    }
+    await saveBlacklist(storage, blacklist);
+    await markOutputDirty();
+    await patchMergedConfig();
+
+    return c.json({ success: true });
+  });
+
+  app.post('/admin/blacklist/batch', async (c) => {
+    if (!verifyAdmin(c.req.raw, config)) {
+      return c.json({ error: 'Unauthorized' }, 401);
+    }
+
+    let body: { type?: string; ids?: string[] };
+    try {
+      body = await c.req.json();
+    } catch {
+      return c.json({ error: 'Invalid JSON' }, 400);
+    }
+
+    const { type, ids } = body;
+    if (!type || !Array.isArray(ids) || ids.length === 0) {
+      return c.json({ error: 'type and ids[] are required' }, 400);
+    }
+    if (ids.length > 500) {
+      return c.json({ error: 'Too many ids (max 500)' }, 400);
+    }
+    if (!['sites', 'parses', 'lives'].includes(type)) {
+      return c.json({ error: 'type must be sites, parses, or lives' }, 400);
+    }
+
+    const blacklist = await loadBlacklist(storage);
+    const list = blacklist[type as keyof typeof blacklist] as string[];
+    let added = 0;
+    for (const id of ids) {
+      if (typeof id === 'string' && !list.includes(id)) {
+        list.push(id);
+        added++;
+      }
+    }
+    await saveBlacklist(storage, blacklist);
+    await markOutputDirty();
+    await patchMergedConfig();
+
+    return c.json({ success: true, added });
+  });
+
+  app.post('/admin/blacklist/batch-delete', async (c) => {
+    if (!verifyAdmin(c.req.raw, config)) {
+      return c.json({ error: 'Unauthorized' }, 401);
+    }
+
+    let body: { type?: string; ids?: string[]; regexNames?: string[]; regexLiveUrls?: string[] };
+    try {
+      body = await c.req.json();
+    } catch {
+      return c.json({ error: 'Invalid JSON' }, 400);
+    }
+
+    const { type, ids, regexNames, regexLiveUrls } = body;
+    if (!type || !Array.isArray(ids) || ids.length === 0) {
+      return c.json({ error: 'type and ids[] are required' }, 400);
+    }
+    if (ids.length > 500) {
+      return c.json({ error: 'Too many ids (max 500)' }, 400);
+    }
+    if (!['sites', 'parses', 'lives'].includes(type)) {
+      return c.json({ error: 'type must be sites, parses, or lives' }, 400);
+    }
+
+    const blacklist = await loadBlacklist(storage);
+    const key = type as keyof typeof blacklist;
+    const idSet = new Set(ids.filter((id): id is string => typeof id === 'string'));
+    const before = (blacklist[key] as string[]).length;
+    (blacklist[key] as string[]) = (blacklist[key] as string[]).filter((v: string) => !idSet.has(v));
+    const removed = before - (blacklist[key] as string[]).length;
+
+    // 正则命中的站点不在 sites 黑名单中；恢复时写入 override，阻止同一
+    // 条规则再次命中。这样“恢复”与“再次屏蔽”都能从编辑器闭环完成。
+    let overridesAdded = 0;
+    if (type === 'sites' && Array.isArray(regexNames)) {
+      const overrideSet = new Set(blacklist.regexBlockOverrides);
+      for (const name of regexNames) {
+        if (typeof name === 'string' && name && !overrideSet.has(name)) {
+          overrideSet.add(name);
+          overridesAdded++;
+        }
+      }
+      blacklist.regexBlockOverrides = [...overrideSet];
+    }
+    if (type === 'lives' && Array.isArray(regexLiveUrls)) {
+      const liveOverrideSet = new Set(blacklist.regexLiveBlockOverrides);
+      for (const url of regexLiveUrls) {
+        if (typeof url === 'string' && url && !liveOverrideSet.has(url)) {
+          liveOverrideSet.add(url);
+          overridesAdded++;
+        }
+      }
+      blacklist.regexLiveBlockOverrides = [...liveOverrideSet];
+    }
+
+    await saveBlacklist(storage, blacklist);
+    await markOutputDirty();
+    await patchMergedConfig();
+
+    return c.json({ success: true, removed, overridesAdded });
+  });
+
+  app.delete('/admin/blacklist', async (c) => {
+    if (!verifyAdmin(c.req.raw, config)) {
+      return c.json({ error: 'Unauthorized' }, 401);
+    }
+
+    let body: { type?: string; id?: string; regexName?: string; regexLiveUrl?: string };
+    try {
+      body = await c.req.json();
+    } catch {
+      return c.json({ error: 'Invalid JSON' }, 400);
+    }
+
+    const { type, id, regexName, regexLiveUrl } = body;
+    if (!type || !id) return c.json({ error: 'type and id are required' }, 400);
+    if (!['sites', 'parses', 'lives'].includes(type)) {
+      return c.json({ error: 'type must be sites, parses, or lives' }, 400);
+    }
+
+    const blacklist = await loadBlacklist(storage);
+    const key = type as keyof typeof blacklist;
+    (blacklist[key] as string[]) = (blacklist[key] as string[]).filter((v: string) => v !== id);
+    if (type === 'sites' && typeof regexName === 'string' && regexName) {
+      const overrideSet = new Set(blacklist.regexBlockOverrides);
+      overrideSet.add(regexName);
+      blacklist.regexBlockOverrides = [...overrideSet];
+    }
+    if (type === 'lives' && typeof regexLiveUrl === 'string' && regexLiveUrl) {
+      const liveOverrideSet = new Set(blacklist.regexLiveBlockOverrides);
+      liveOverrideSet.add(regexLiveUrl);
+      blacklist.regexLiveBlockOverrides = [...liveOverrideSet];
+    }
+    await saveBlacklist(storage, blacklist);
+    await markOutputDirty();
+    await patchMergedConfig();
+
+    return c.json({ success: true });
+  });
+
+  // ─── 黑名单变更后实时 patch merged_config ──────────────
+  async function patchMergedConfig(): Promise<void> {
+    const fullRaw = await storage.get(KV_MERGED_CONFIG_FULL);
+    if (!fullRaw) return;
+    const blacklist = await loadBlacklist(storage);
+    const hasBlacklist = blacklist.sites.length > 0 || blacklist.parses.length > 0 || blacklist.lives.length > 0 || blacklist.regexRules.some(r => r.enabled);
+
+    let result: TVBoxConfig;
+    if (!hasBlacklist) {
+      result = JSON.parse(fullRaw);
+    } else {
+      const fullConfig: TVBoxConfig = JSON.parse(fullRaw);
+      const { config: filtered } = await applyBlacklist(fullConfig, blacklist);
+      result = filtered;
+    }
+
+    // 保留当前已合并的 Native lives（避免回退到 FongMi 格式）
+    const currentRaw = await storage.get(KV_MERGED_CONFIG);
+    if (currentRaw) {
+      try {
+        const current: TVBoxConfig = JSON.parse(currentRaw);
+        if (Array.isArray(current.lives) && current.lives.length > 0 && current.lives[0]?.group) {
+          result.lives = current.lives;
+        }
+      } catch { /* ignore parse error */ }
+    }
+
+    // 重新应用 JAR proxy rewrite（与 aggregator Step 7 一致）
+    result = await rewriteJarUrls(result, BASE_URL_PLACEHOLDER, storage);
+    await storage.put(KV_MERGED_CONFIG, JSON.stringify(result));
+    await clearDirtyMarker(storage);
+  }
+
+  // ─── 正则黑名单 ─────────────────────────────────────────
+  app.get('/admin/blacklist/regex', async (c) => {
+    if (!verifyAdmin(c.req.raw, config)) return c.json({ error: 'Unauthorized' }, 401);
+    const blacklist = await loadBlacklist(storage);
+    return c.json({ rules: blacklist.regexRules, overrides: blacklist.regexBlockOverrides });
+  });
+
+  app.post('/admin/blacklist/regex', async (c) => {
+    if (!verifyAdmin(c.req.raw, config)) return c.json({ error: 'Unauthorized' }, 401);
+    if (deps.isSyncing?.()) return c.json({ error: 'Aggregation in progress, try later' }, 409);
+    const body = await c.req.json<{ pattern: string; field: 'name' | 'api' | 'key'; enabled?: boolean }>();
+    if (!body.pattern || !['name', 'api', 'key'].includes(body.field)) {
+      return c.json({ error: 'Invalid input: pattern and field (name|api|key) required' }, 400);
+    }
+    const validation = validateRegexRule(body.pattern);
+    if (!validation.ok) return c.json({ error: validation.error }, 400);
+    const rule = {
+      id: crypto.randomUUID().slice(0, 8),
+      pattern: body.pattern,
+      field: body.field,
+      enabled: body.enabled !== false,
+      createdAt: new Date().toISOString(),
+    };
+    const blacklist = await loadBlacklist(storage);
+    await saveRegexRule(storage, blacklist, rule);
+    await markOutputDirty();
+    await patchMergedConfig();
+    return c.json({ success: true, rule });
+  });
+
+  app.put('/admin/blacklist/regex/:id', async (c) => {
+    if (!verifyAdmin(c.req.raw, config)) return c.json({ error: 'Unauthorized' }, 401);
+    if (deps.isSyncing?.()) return c.json({ error: 'Aggregation in progress, try later' }, 409);
+    const id = c.req.param('id');
+    const body = await c.req.json<{ pattern?: string; field?: 'name' | 'api' | 'key'; enabled?: boolean }>();
+    if (body.pattern) {
+      const validation = validateRegexRule(body.pattern);
+      if (!validation.ok) return c.json({ error: validation.error }, 400);
+    }
+    if (body.field && !['name', 'api', 'key'].includes(body.field)) {
+      return c.json({ error: 'Invalid field' }, 400);
+    }
+    const blacklist = await loadBlacklist(storage);
+    if (!blacklist.regexRules.find(r => r.id === id)) return c.json({ error: 'Rule not found' }, 404);
+    await updateRegexRule(storage, blacklist, id, body);
+    await markOutputDirty();
+    await patchMergedConfig();
+    return c.json({ success: true });
+  });
+
+  app.delete('/admin/blacklist/regex/:id', async (c) => {
+    if (!verifyAdmin(c.req.raw, config)) return c.json({ error: 'Unauthorized' }, 401);
+    const id = c.req.param('id');
+    const blacklist = await loadBlacklist(storage);
+    if (!blacklist.regexRules.find(r => r.id === id)) return c.json({ error: 'Rule not found' }, 404);
+    await deleteRegexRule(storage, blacklist, id);
+    await markOutputDirty();
+    await patchMergedConfig();
+    return c.json({ success: true });
+  });
+
+  app.post('/admin/blacklist/regex/test', async (c) => {
+    if (!verifyAdmin(c.req.raw, config)) return c.json({ error: 'Unauthorized' }, 401);
+    const body = await c.req.json<{ pattern: string; field: 'name' | 'api' | 'key' }>();
+    if (!body.pattern || !['name', 'api', 'key'].includes(body.field)) {
+      return c.json({ error: 'Invalid input' }, 400);
+    }
+    const validation = validateRegexRule(body.pattern);
+    if (!validation.ok) return c.json({ error: validation.error }, 400);
+    const raw = await storage.get(KV_MERGED_CONFIG_FULL);
+    if (!raw) return c.json({ matched: [] });
+    const fullConfig: TVBoxConfig = JSON.parse(raw);
+    const result = testRegexAgainstSites(fullConfig.sites || [], body.pattern, body.field);
+    return c.json(result);
+  });
+
+  // ─── 聚合日志 ──────────────────────────────────────────
+  app.get('/admin/agg-logs', async (c) => {
+    if (!verifyAdmin(c.req.raw, config)) {
+      return c.json({ error: 'Unauthorized' }, 401);
+    }
+    const raw = await storage.get(KV_AGG_LOGS);
+    const logs = raw ? JSON.parse(raw) : [];
+    const limitStr = c.req.query('limit');
+    const limit = limitStr ? Math.min(parseInt(limitStr) || 20, 50) : 20;
+    const compact = c.req.query('compact') === '1' || c.req.query('compact') === 'true';
+    const sliced = logs.slice(-limit).reverse();
+    if (!compact) {
+      return c.json({ total: logs.length, logs: sliced });
+    }
+    // Keep the admin log view small enough for high-latency deployments while
+    // preserving exact totals so the UI can show "+N more".
+    const maxItems = 10;
+    const maxErrorLength = 240;
+    const compactLogs = sliced.map((log: Record<string, unknown>) => {
+      const addedSites = Array.isArray(log.addedSites) ? log.addedSites : [];
+      const removedSites = Array.isArray(log.removedSites) ? log.removedSites : [];
+      const failedSources = Array.isArray(log.failedSources) ? log.failedSources : [];
+      const errorMessage = typeof log.errorMessage === 'string'
+        ? log.errorMessage.slice(0, maxErrorLength)
+        : undefined;
+      return {
+        id: log.id,
+        startTime: log.startTime,
+        endTime: log.endTime,
+        durationMs: log.durationMs,
+        success: log.success,
+        errorMessage,
+        totalSources: log.totalSources,
+        okSources: log.okSources,
+        finalSiteCount: log.finalSiteCount,
+        finalParseCount: log.finalParseCount,
+        finalLiveCount: log.finalLiveCount,
+        blacklistRemovedSites: log.blacklistRemovedSites,
+        blacklistRemovedParses: log.blacklistRemovedParses,
+        blacklistRemovedLives: log.blacklistRemovedLives,
+        addedSites: addedSites.slice(0, maxItems).map((site: Record<string, unknown>) => ({ key: site.key, name: site.name })),
+        addedSiteCount: addedSites.length,
+        addedTruncated: addedSites.length > maxItems,
+        removedSites: removedSites.slice(0, maxItems).map((site: Record<string, unknown>) => ({ key: site.key, name: site.name })),
+        removedSiteCount: removedSites.length,
+        removedTruncated: removedSites.length > maxItems,
+        failedSources: failedSources.slice(0, maxItems).map((source: Record<string, unknown>) => ({
+          url: source.url,
+          name: source.name,
+          status: source.status,
+          errorMessage: typeof source.errorMessage === 'string' ? source.errorMessage.slice(0, maxErrorLength) : undefined,
+        })),
+        failedSourceCount: failedSources.length,
+        failedTruncated: failedSources.length > maxItems,
+      };
+    });
+    return c.json({ total: logs.length, logs: compactLogs });
+  });
+
+  app.delete('/admin/agg-logs', async (c) => {
+    if (!verifyAdmin(c.req.raw, config)) {
+      return c.json({ error: 'Unauthorized' }, 401);
+    }
+    await storage.put(KV_AGG_LOGS, '[]');
+    return c.json({ success: true });
+  });
+
+  app.get('/admin/dirty-marker', async (c) => {
+    if (!verifyAdmin(c.req.raw, config)) {
+      return c.json({ error: 'Unauthorized' }, 401);
+    }
+    return c.json({ dirty: await getDirtyMarker(storage) });
+  });
+
+  app.delete('/admin/dirty-marker', async (c) => {
+    if (!verifyAdmin(c.req.raw, config)) {
+      return c.json({ error: 'Unauthorized' }, 401);
+    }
+    await clearDirtyMarker(storage);
+    return c.json({ success: true, dirty: false });
+  });
+
+  // ─── 分组排序 ──────────────────────────────────────────
+  app.get('/admin/group-order', async (c) => {
+    if (!verifyAdmin(c.req.raw, config)) {
+      return c.json({ error: 'Unauthorized' }, 401);
+    }
+    const cfg = await loadGroupOrder(storage);
+    return c.json(cfg);
+  });
+
+  app.put('/admin/group-order', async (c) => {
+    if (!verifyAdmin(c.req.raw, config)) {
+      return c.json({ error: 'Unauthorized' }, 401);
+    }
+    let body: { rules?: unknown; unmatchedPosition?: string; enabled?: boolean };
+    try {
+      body = await c.req.json();
+    } catch {
+      return c.json({ error: 'Invalid JSON' }, 400);
+    }
+    const cfg = {
+      rules: Array.isArray(body.rules) ? body.rules : [],
+      unmatchedPosition: (body.unmatchedPosition === 'before' ? 'before' : 'after') as 'before' | 'after',
+      enabled: body.enabled !== false,
+    };
+    await saveGroupOrder(storage, cfg);
+    await markOutputDirty();
+    return c.json({ success: true, ...cfg });
+  });
+
+  // ─── 去重配置 ──────────────────────────────────────────
+  app.get('/admin/dedup-config', async (c) => {
+    if (!verifyAdmin(c.req.raw, config)) {
+      return c.json({ error: 'Unauthorized' }, 401);
+    }
+    const raw = await storage.get(KV_DEDUP_CONFIG);
+    if (!raw) {
+      return c.json({ similarDedup: true, similarDedupThreshold: 0.85 });
+    }
+    try {
+      return c.json(JSON.parse(raw));
+    } catch {
+      return c.json({ similarDedup: true, similarDedupThreshold: 0.85 });
+    }
+  });
+
+  app.put('/admin/dedup-config', async (c) => {
+    if (!verifyAdmin(c.req.raw, config)) {
+      return c.json({ error: 'Unauthorized' }, 401);
+    }
+    let body: { similarDedup?: boolean; similarDedupThreshold?: number };
+    try {
+      body = await c.req.json();
+    } catch {
+      return c.json({ error: 'Invalid JSON' }, 400);
+    }
+    const cfg = {
+      similarDedup: body.similarDedup !== false,
+      similarDedupThreshold: typeof body.similarDedupThreshold === 'number'
+        ? Math.max(0.5, Math.min(1.0, body.similarDedupThreshold))
+        : 0.85,
+    };
+    await storage.put(KV_DEDUP_CONFIG, JSON.stringify(cfg));
+    await markOutputDirty();
+    return c.json({ success: true, ...cfg });
+  });
+
+  // ─── 背景设置 ──────────────────────────────────────────
+
+  app.get('/admin/bg-settings', async (c) => {
+    if (!verifyAdmin(c.req.raw, config)) {
+      return c.json({ error: 'Unauthorized' }, 401);
+    }
+    const raw = await storage.get(KV_BG_SETTINGS);
+    if (!raw) return c.json({ type: 'default' });
+    try {
+      return c.json(JSON.parse(raw));
+    } catch {
+      return c.json({ type: 'default' });
+    }
+  });
+
+  app.put('/admin/bg-settings', async (c) => {
+    if (!verifyAdmin(c.req.raw, config)) {
+      return c.json({ error: 'Unauthorized' }, 401);
+    }
+    let body: { type?: string; imageUrl?: string; overlay?: number; solidColor?: string; gradient?: string };
+    try {
+      body = await c.req.json();
+    } catch {
+      return c.json({ error: 'Invalid JSON' }, 400);
+    }
+    const cfg = {
+      type: body.type || 'default',
+      imageUrl: body.imageUrl || '',
+      overlay: typeof body.overlay === 'number' ? Math.max(0, Math.min(100, body.overlay)) : 85,
+      solidColor: body.solidColor || '#0a0e14',
+      gradient: body.gradient || '',
+    };
+    await storage.put(KV_BG_SETTINGS, JSON.stringify(cfg));
+    storage.clear();
+    return c.json({ success: true, ...cfg });
+  });
+
+  // ─── 刷新 ─────────────────────────────────────────────
+  app.get('/admin/aggregation-status', async (c) => {
+    if (!verifyAdmin(c.req.raw, config)) {
+      return c.json({ error: 'Unauthorized' }, 401);
+    }
+    if (deps.aggregationStatus) {
+      return c.json(await deps.aggregationStatus());
+    }
+    return c.json({
+      running: deps.isSyncing?.() === true,
+      completed: false,
+      message: deps.isSyncing?.() ? 'Aggregation is running' : 'Aggregation status is unavailable',
+    });
+  });
+
+  app.post('/refresh', async (c) => {
+    if (config.refreshToken || config.adminToken) {
+      const auth = c.req.raw.headers.get('Authorization');
+      const validTokens = [config.refreshToken, config.adminToken].filter(Boolean);
+      if (!validTokens.some((t) => auth === `Bearer ${t}`)) {
+        return c.json({ error: 'Unauthorized' }, 401);
+      }
+    }
+
+    try {
+      // 等待入口确认聚合已进入 running（或已有任务正在运行），再返回 202；
+      // 不能让“调度 Promise 已创建”冒充“任务已真正启动”。
+      const result = await deps.triggerRefresh();
+      const normalized: AggregationTriggerResult = result ?? {
+        started: true,
+        running: false,
+        completed: true,
+        message: 'Refresh completed',
+      };
+      if (normalized.skipped) {
+        return c.json({
+          success: false,
+          ...normalized,
+          error: normalized.message || 'Aggregation is already running',
+        }, 409);
+      }
+      if (normalized.started && normalized.running) {
+        return c.json({
+          success: true,
+          ...normalized,
+        }, 202);
+      }
+      if (normalized.completed) {
+        return c.json({
+          success: true,
+          ...normalized,
+        }, 200);
+      }
+      return c.json({
+        success: false,
+        ...normalized,
+        error: normalized.message || 'Refresh failed',
+      }, 500);
+    } catch (error: unknown) {
+      const msg = error instanceof Error ? error.message : String(error);
+      return c.json({ success: false, error: msg }, 500);
+    }
+  });
+
+  // ─── 直播下发策略 API ─────────────────────────────────────
+  const liveDistributionPayload = async () => {
+    const distribution = await loadLiveDistribution(storage);
+    const policy = toLiveDistributionPolicy(distribution);
+    const candidates = await listAllLiveProxyEntries(storage);
+    const selectedKeys = new Set(
+      selectLiveDistribution(candidates, policy).map((entry) => entry.key),
+    );
+    const categories: Record<string, { total: number; selected: number }> = {};
+    for (const entry of candidates) {
+      const category = entry.category || 'other';
+      const bucket = categories[category] || (categories[category] = { total: 0, selected: 0 });
+      bucket.total += 1;
+      if (selectedKeys.has(entry.key)) bucket.selected += 1;
+    }
+    return {
+      distribution,
+      counts: {
+        candidates: candidates.length,
+        qualityPool: candidates.filter(isLiveProxyEntryDistributable).length,
+        selected: selectedKeys.size,
+      },
+      categories,
+      entries: candidates.map((entry) => ({
+        key: entry.key,
+        name: entry.name || '',
+        url: entry.url,
+        kind: entry.kind || 'aggregated',
+        format: entry.format || 'unknown',
+        category: entry.category || 'other',
+        health: entry.health,
+        everSucceeded: entry.everSucceeded ?? !!entry.successfulAt,
+        textReady: entry.textReady === true,
+        lastFailure: entry.lastFailure,
+        qualityScore: entry.qualityScore ?? 0,
+        rank: entry.rank ?? 0,
+        channelCount: entry.channelCount ?? null,
+        totalEntries: entry.totalEntries ?? null,
+        usableEntries: entry.usableEntries ?? null,
+        playableRatio: entry.playableRatio ?? null,
+        adRatio: entry.adRatio ?? null,
+        downloadMs: entry.downloadMs ?? null,
+        successfulAt: entry.successfulAt || null,
+        checkedAt: entry.checkedAt,
+        selected: selectedKeys.has(entry.key),
+        distributable: isLiveProxyEntryDistributable(entry),
+      })),
+    };
+  };
+
+  app.get('/admin/live-distribution', async (c) => {
+    if (!verifyAdmin(c.req.raw, config)) return c.json({ error: 'Unauthorized' }, 401);
+    return c.json(await liveDistributionPayload());
+  });
+
+  // 手动推进一个直播正文准备分片。
+  // CF 免费 Worker 不能在单个聚合任务内下载全部直播源，这里给运维提供
+  // 可重复调用的推进入口；每个分片完成后立即刷新候选树与运行时输出。
+  app.post('/admin/live-prepare-chunk', async (c) => {
+    if (!verifyAdmin(c.req.raw, config)) return c.json({ error: 'Unauthorized' }, 401);
+    if (!deps.triggerLivePrepare) {
+      return c.json({ error: 'Live preparation is only available in the Cloudflare runtime' }, 501);
+    }
+    if (deps.isSyncing?.()) {
+      return c.json({ success: false, skipped: true, reason: 'aggregation-running' }, 409);
+    }
+    const integerQuery = (name: string, fallback: number, min: number, max: number) => {
+      const value = Number(c.req.query(name));
+      return Number.isFinite(value) ? Math.min(max, Math.max(min, Math.floor(value))) : fallback;
+    };
+    const forceNewRound = /^(?:1|true|yes)$/i.test(c.req.query('force') || '');
+    const deferRebuild = /^(?:1|true|yes)$/i.test(c.req.query('deferRebuild') || '');
+    const rebuildOnly = /^(?:1|true|yes)$/i.test(c.req.query('rebuildOnly') || '');
+    try {
+      const result = await deps.triggerLivePrepare({
+        batchSize: integerQuery('batchSize', 8, 1, 8),
+        timeoutMs: integerQuery('timeoutMs', 6000, 1000, 15000),
+        concurrency: integerQuery('concurrency', 3, 1, 3),
+        forceNewRound,
+        deferRebuild,
+        rebuildOnly,
+      });
+      const summary = result && typeof result === 'object'
+        ? result as {
+          state?: unknown;
+          readyEntries?: unknown[];
+          preparedGroups?: unknown[];
+          runtimeGroups?: unknown[];
+          rebuilt?: boolean;
+          changed?: boolean;
+          version?: string;
+        }
+        : null;
+      return c.json({
+        success: true,
+        result: summary ? {
+          state: summary.state,
+          readyEntries: summary.readyEntries?.length ?? 0,
+          preparedGroups: summary.preparedGroups?.length ?? 0,
+          runtimeGroups: summary.runtimeGroups?.length ?? 0,
+          rebuilt: summary.rebuilt === true,
+          changed: summary.changed === true,
+          version: summary.version,
+        } : result,
+      });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      return c.json({ success: false, error: message }, 500);
+    }
+  });
+
+  app.put('/admin/live-distribution', async (c) => {
+    if (!verifyAdmin(c.req.raw, config)) return c.json({ error: 'Unauthorized' }, 401);
+    let body: unknown;
+    try {
+      body = await c.req.json();
+    } catch {
+      return c.json({ error: 'Invalid JSON' }, 400);
+    }
+    const saved = await saveLiveDistribution(storage, body);
+    const rebuild = await rebuildLiveOutputSafe('policy-save');
+    return c.json({ success: true, rebuild, ...(await liveDistributionPayload()) });
+  });
+
+  app.get('/admin/live-merge-report', async (c) => {
+    if (!verifyAdmin(c.req.raw, config)) return c.json({ error: 'Unauthorized' }, 401);
+    const raw = await storage.get(KV_LIVE_MERGE_REPORT);
+    if (!raw) return c.json({ updatedAt: null });
+    try {
+      return c.json(JSON.parse(raw));
+    } catch {
+      return c.json({ updatedAt: null });
+    }
+  });
+
+  app.get('/admin/live-attach-auth', async (c) => {
+    if (!verifyAdmin(c.req.raw, config)) return c.json({ error: 'Unauthorized' }, 401);
+    const distribution = await loadLiveDistribution(storage);
+    const distributionCodes = await loadClientDistribution(storage);
+    const overrides = await loadLiveAttachOverrides();
+    return c.json({
+      attachToAuth: distribution.attachToAuth,
+      configs: distributionCodes.authCodes.map((item) => ({
+        code: item.code,
+        label: item.label,
+        enabled: item.enabled,
+        attachLives: Object.prototype.hasOwnProperty.call(overrides, item.code)
+          ? overrides[item.code]
+          : item.attachLives ?? distribution.attachToAuth,
+      })),
+    });
+  });
+
+  app.put('/admin/live-attach-auth', async (c) => {
+    if (!verifyAdmin(c.req.raw, config)) return c.json({ error: 'Unauthorized' }, 401);
+    let body: { code?: string; enabled?: boolean };
+    try {
+      body = await c.req.json();
+    } catch {
+      return c.json({ error: 'Invalid JSON' }, 400);
+    }
+    const code = body.code?.trim();
+    if (!code || typeof body.enabled !== 'boolean') {
+      return c.json({ error: 'code and enabled are required' }, 400);
+    }
+    const overrides = await loadLiveAttachOverrides();
+    overrides[code] = body.enabled;
+    await storage.put(KV_LIVE_ATTACH_AUTH, JSON.stringify(overrides));
+    storage.clear();
+    return c.json({ success: true, code, enabled: body.enabled });
+  });
+
+  // 立即验证单个直播入口：复用整源质量门禁，回写健康池，不阻塞其他请求。
+  app.post('/admin/live-verify', async (c) => {
+    if (!verifyAdmin(c.req.raw, config)) return c.json({ error: 'Unauthorized' }, 401);
+    let body: { key?: string };
+    try {
+      body = await c.req.json();
+    } catch {
+      return c.json({ error: 'Invalid JSON' }, 400);
+    }
+    const key = body.key?.trim();
+    if (!key) return c.json({ error: 'key is required' }, 400);
+    const source = await lookupLiveSource(key, storage);
+    if (!source) return c.json({ error: 'Unknown live source key' }, 404);
+    const channelSpeedMap = await loadChannelSpeedMap(storage);
+    const isCfRuntime = !!config.workerBaseUrl && typeof caches !== 'undefined';
+    const result = await filterLivesBySourceDetailed(
+      [{ name: source.name || '直播源', url: source.url, ua: source.ua, header: source.header }],
+      isCfRuntime ? 4500 : 8000,
+      channelSpeedMap,
+      {
+        maxUrlsPerChannel: -1,
+        maxChannels: 12000,
+        minChannelsPerSource: 5,
+        maxAdRatio: 0.5,
+        minPlayableRatio: 0,
+        storage,
+        concurrency: 1,
+        useCache: true,
+        forceRefresh: true,
+      },
+    );
+    const ok = result.groups.length > 0;
+    const sourceText = ok ? formatLiveGroupsAsTxt(result.groups) : '';
+    const validText = sourceText.trim() && sourceText.includes('#genre#') ? sourceText : '';
+    const state = validText ? 'valid' : (result.failure === 'invalid' ? 'invalid' : 'transient');
+    let entry: Awaited<ReturnType<typeof recordLiveProxyValidation>> = null;
+    if (state === 'valid') {
+      const manifest = await updateLiveProxyManifest(
+        [{ name: source.name || '直播源', url: source.url, ua: source.ua, header: source.header }],
+        storage,
+        {
+          validUrls: [source.url],
+          transientUrls: [],
+          invalidUrls: [],
+          texts: { [source.url]: validText },
+          checkedAt: new Date().toISOString(),
+        },
+      );
+      entry = manifest.entries.find((item) => item.key === key) || null;
+    } else {
+      entry = await recordLiveProxyValidation(key, state, storage);
+    }
+    await rebuildLiveOutputSafe('manual-live-verify');
+    return c.json({ success: true, state, entry });
+  });
+
+  // ─── 直播禁用开关 ─────────────────────────────────────────
+  app.get('/admin/live-disabled', async (c) => {
+    const raw = await storage.get(KV_LIVE_DISABLED);
+    return c.json({ disabled: raw === 'true' });
+  });
+
+  app.put('/admin/live-disabled', async (c) => {
+    if (config.adminToken) {
+      const auth = c.req.raw.headers.get('Authorization');
+      if (auth !== `Bearer ${config.adminToken}`) return c.json({ error: 'Unauthorized' }, 401);
+    }
+    if (deps.isSyncing?.()) {
+      return c.json({ error: 'Aggregation in progress, try later' }, 409);
+    }
+    const body = await c.req.json<{ disabled: boolean }>();
+    await storage.put(KV_LIVE_DISABLED, body.disabled ? 'true' : 'false');
+    if (body.disabled) {
+      const currentRaw = await storage.get(KV_MERGED_CONFIG);
+      if (currentRaw) {
+        try {
+          const current: TVBoxConfig = JSON.parse(currentRaw);
+          current.lives = [];
+          await storage.put(KV_MERGED_CONFIG, JSON.stringify(current));
+        } catch {
+          await markOutputDirty();
+        }
+      }
+      await storage.put(KV_LIVE_MERGED_DATA, '[]');
+      await storage.put(KV_LIVE_MERGED_TXT, '');
+      await clearDirtyMarker(storage);
+      return c.json({ success: true, disabled: body.disabled, patched: true });
+    }
+    await markOutputDirty();
+    try { await deps.triggerRefresh(); } catch { /* best effort */ }
+    return c.json({ success: true, disabled: body.disabled, patched: false });
+  });
+
+  // ─── 忽略第三方直播源开关 ──────────────────────────────────
+  app.get('/admin/ignore-aggregated-lives', async (c) => {
+    const raw = await storage.get(KV_IGNORE_AGGREGATED_LIVES);
+    return c.json({ ignore: raw === 'true' });
+  });
+
+  app.put('/admin/ignore-aggregated-lives', async (c) => {
+    if (config.adminToken) {
+      const auth = c.req.raw.headers.get('Authorization');
+      if (auth !== `Bearer ${config.adminToken}`) return c.json({ error: 'Unauthorized' }, 401);
+    }
+    if (deps.isSyncing?.()) {
+      return c.json({ error: 'Aggregation in progress, try later' }, 409);
+    }
+    const body = await c.req.json<{ ignore: boolean }>();
+    await storage.put(KV_IGNORE_AGGREGATED_LIVES, body.ignore ? 'true' : 'false');
+    await markOutputDirty();
+    // 开关影响源集合，先按当前候选树立即重建；随后再触发完整聚合刷新。
+    const rebuild = await rebuildLiveOutputSafe('ignore-aggregated-lives');
+    try { await deps.triggerRefresh(); } catch { /* best effort */ }
+    return c.json({ success: true, ignore: body.ignore, rebuild });
+  });
+
+  // ─── 直播合并模式 ─────────────────────────────────────────
+  app.get('/admin/live-merge-mode', async (c) => {
+    const raw = await storage.get(KV_LIVE_MERGE_MODE);
+    return c.json({ mode: raw || 'separated' });
+  });
+
+  app.put('/admin/live-merge-mode', async (c) => {
+    if (config.adminToken) {
+      const auth = c.req.raw.headers.get('Authorization');
+      if (auth !== `Bearer ${config.adminToken}`) return c.json({ error: 'Unauthorized' }, 401);
+    }
+    if (deps.isSyncing?.()) {
+      return c.json({ error: 'Aggregation in progress, try later' }, 409);
+    }
+    const body = await c.req.json<{ mode: string }>();
+    const mode = body.mode === 'merged' ? 'merged' : 'separated';
+    await storage.put(KV_LIVE_MERGE_MODE, mode);
+    await markOutputDirty();
+    // 模式影响每个频道的线路聚合方式，先立即重建，避免旧模式输出继续命中断路。
+    const rebuild = await rebuildLiveOutputSafe('merge-mode');
+    try { await deps.triggerRefresh(); } catch { /* best effort */ }
+    return c.json({ success: true, mode, rebuild });
+  });
+
+  // ─── 智能 Base URL 开关 ──────────────────────────────────
+  app.get('/admin/smart-base-url', async (c) => {
+    const raw = await storage.get(KV_SMART_BASE_URL_ENABLED);
+    return c.json({ enabled: raw === 'true' });
+  });
+
+  app.put('/admin/smart-base-url', async (c) => {
+    if (config.adminToken) {
+      const auth = c.req.raw.headers.get('Authorization');
+      if (auth !== `Bearer ${config.adminToken}`) return c.json({ error: 'Unauthorized' }, 401);
+    }
+    const body = await c.req.json<{ enabled: boolean }>();
+    await storage.put(KV_SMART_BASE_URL_ENABLED, body.enabled ? 'true' : 'false');
+    storage.clear();
+    return c.json({ success: true, enabled: body.enabled });
+  });
+
+  // ─── 站点验活设置 ───────────────────────────────────────
+  app.get('/admin/site-probe-depth', async (c) => {
+    const raw = await storage.get(KV_SITE_PROBE_DEPTH);
+    return c.json({ depth: raw || 'deep' });
+  });
+
+  app.put('/admin/site-probe-depth', async (c) => {
+    if (config.adminToken) {
+      const auth = c.req.raw.headers.get('Authorization');
+      if (auth !== `Bearer ${config.adminToken}`) return c.json({ error: 'Unauthorized' }, 401);
+    }
+    const body = await c.req.json<{ depth: 'shallow' | 'deep' }>();
+    if (!['shallow', 'deep'].includes(body.depth)) return c.json({ error: 'Invalid depth' }, 400);
+    await storage.put(KV_SITE_PROBE_DEPTH, body.depth);
+    await markOutputDirty();
+    return c.json({ success: true, depth: body.depth });
+  });
+
+  app.get('/admin/site-auto-clean', async (c) => {
+    const raw = await storage.get(KV_SITE_AUTO_CLEAN);
+    return c.json({ enabled: raw === 'true' });
+  });
+
+  app.put('/admin/site-auto-clean', async (c) => {
+    if (config.adminToken) {
+      const auth = c.req.raw.headers.get('Authorization');
+      if (auth !== `Bearer ${config.adminToken}`) return c.json({ error: 'Unauthorized' }, 401);
+    }
+    const body = await c.req.json<{ enabled: boolean }>();
+    await storage.put(KV_SITE_AUTO_CLEAN, body.enabled ? 'true' : 'false');
+    await markOutputDirty();
+    return c.json({ success: true, enabled: body.enabled });
+  });
+
+  app.get('/admin/site-health', async (c) => {
+    if (!verifyAdmin(c.req.raw, config)) return c.json({ error: 'Unauthorized' }, 401);
+    const raw = await storage.get(KV_SITE_HEALTH_MAP);
+    const healthMap = raw ? JSON.parse(raw) : {};
+    return c.json(healthMap);
+  });
+
+  // 频道级测速 admin 路由（仅 Node/Docker 启用）
+  if (deps.enableChannelProbe) {
+    mountChannelProbeRoutes(app, {
+      storage,
+      config,
+      triggerChannelProbe: deps.triggerChannelProbe,
+      onChannelProbeScheduleChange: deps.onChannelProbeScheduleChange,
+      getChannelProbeInitialTime: deps.getChannelProbeInitialTime,
+    });
+  }
+
+  // Builder 路由（仅 Node/Docker 启用，动态 import 避免 CF bundle 引入 fs/path）
+  if (deps.enableBuilder) {
+    import('./routes/builder').then(({ mountBuilderRoutes }) => {
+      mountBuilderRoutes(app, { storage, config });
+    });
+  }
+
+  // ─── 图片代理（供 reader 漫画阅读器使用）─────────────────
+  app.get('/img-proxy', async (c) => {
+    const url = c.req.query('url');
+    if (!url) return c.text('missing url', 400);
+
+    const referer = c.req.query('referer') || new URL(url).origin + '/';
+
+    try {
+      const resp = await fetch(url, {
+        headers: {
+          'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+          'Referer': referer,
+          'Accept': 'image/webp,image/apng,image/*,*/*;q=0.8',
+        },
+      });
+
+      if (!resp.ok) return c.body(null, resp.status as 502);
+
+      return new Response(resp.body, {
+        headers: {
+          'Content-Type': resp.headers.get('content-type') || 'image/jpeg',
+          'Cache-Control': 'public, max-age=86400',
+          'Access-Control-Allow-Origin': '*',
+        },
+      });
+    } catch {
+      return c.body(null, 502);
+    }
+  });
+
+  // ─── Reader 通用代理（受客户端鉴权控制，不接受 Cookie 透传）──
+  const handleReaderProxy = async (c: any) => {
+    const baseUrl = await resolveBaseUrl(c);
+    if (baseUrl instanceof Response) return baseUrl;
+    const authResolved = await resolveOrRejectClientContext(c, baseUrl);
+    if (authResolved.response) return authResolved.response;
+
+    const url = c.req.query('url');
+    if (!url) return c.text('missing url', 400);
+
+    let referer: string;
+    try {
+      referer = c.req.query('referer') || new URL(url).origin + '/';
+    } catch {
+      return c.text('invalid url', 400);
+    }
+
+    const headers: Record<string, string> = {
+      'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/148.0.0.0 Safari/537.36',
+      'Referer': referer,
+      'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+      'Accept-Language': 'zh-CN,zh;q=0.9,en-US;q=0.8,en;q=0.7',
+    };
+
+    try {
+      const resp = await fetch(url, { headers });
+
+      return new Response(resp.body, {
+        status: resp.status,
+        headers: {
+          'Content-Type': resp.headers.get('content-type') || 'text/plain',
+          'Access-Control-Allow-Origin': '*',
+        },
+      });
+    } catch {
+      return c.body(null, 502);
+    }
+  };
+  app.get('/reader-proxy', handleReaderProxy);
+  app.get('/auth/:code/reader-proxy', handleReaderProxy);
+
+  return app;
+}
+
+function verifyAdmin(request: Request, config: AppConfig): boolean {
+  const token = config.adminToken;
+  if (!token) return false;
+  const auth = request.headers.get('Authorization');
+  return auth === `Bearer ${token}`;
+}

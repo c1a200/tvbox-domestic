@@ -1,0 +1,93 @@
+{
+  "generatedAt": "2026-11-26T13:50:43.435Z",
+  "generatedAtLocal": "2026/11/26 21:50:43",
+  "pagesBase": "https://c1a200.github.io/tvbox-domestic",
+  "configUrl": "https://c1a200.github.io/tvbox-domestic/config.json",
+  "sites": {
+    "original": 759,
+    "published": 735,
+    "removed": 24,
+    "removedForJar": 24,
+    "removedForLocalUrl": 0
+  },
+  "parses": 3,
+  "lives": [
+    {
+      "name": "live",
+      "key": "2ad15e2e6b03d386",
+      "url": "https://c1a200.github.io/tvbox-domestic/live/2ad15e2e6b03d386.txt",
+      "channels": 1445,
+      "urls": 1558
+    },
+    {
+      "name": "SAO0",
+      "key": "0ad96a5d31734b1d",
+      "url": "https://c1a200.github.io/tvbox-domestic/live/0ad96a5d31734b1d.txt",
+      "channels": 427,
+      "urls": 488
+    },
+    {
+      "name": "SAO0",
+      "key": "e16630d92969fe3b",
+      "url": "https://c1a200.github.io/tvbox-domestic/live/e16630d92969fe3b.txt",
+      "channels": 427,
+      "urls": 488
+    },
+    {
+      "name": "Kimentanm",
+      "key": "9afb7ea3eaede986",
+      "url": "https://c1a200.github.io/tvbox-domestic/live/9afb7ea3eaede986.txt",
+      "channels": 47,
+      "urls": 44
+    },
+    {
+      "name": "综合",
+      "key": "46a656f4417e2c4d",
+      "url": "https://c1a200.github.io/tvbox-domestic/live/46a656f4417e2c4d.txt",
+      "channels": 107,
+      "urls": 101
+    },
+    {
+      "name": "24live",
+      "key": "5fabc035328dc0e4",
+      "url": "https://c1a200.github.io/tvbox-domestic/live/5fabc035328dc0e4.txt",
+      "channels": 472,
+      "urls": 441
+    },
+    {
+      "name": "YY轮播",
+      "key": "a80070047d71f47a",
+      "url": "https://c1a200.github.io/tvbox-domestic/live/a80070047d71f47a.txt",
+      "channels": 433,
+      "urls": 431
+    },
+    {
+      "name": "斗鱼一起看",
+      "key": "b42d6380e935f40e",
+      "url": "https://c1a200.github.io/tvbox-domestic/live/b42d6380e935f40e.txt",
+      "channels": 644,
+      "urls": 642
+    },
+    {
+      "name": "虎牙一起看",
+      "key": "ab938de16e0d3d1c",
+      "url": "https://c1a200.github.io/tvbox-domestic/live/ab938de16e0d3d1c.txt",
+      "channels": 1067,
+      "urls": 1065
+    }
+  ],
+  "jars": {
+    "discovered": 29,
+    "published": 27,
+    "unavailable": [
+      {
+        "key": "be6121b5c37471b191114027123912d2",
+        "reason": "local service: HTTP 502; cached file: ENOENT: no such file or directory, open 'E:\\pyprojects\\tvbox-domestic\\data\\jars\\be6121b5c37471b191114027123912d2.jar'; upstream: HTTP 403"
+      },
+      {
+        "key": "dc29a25f7393c2c3aa9187a57f708309",
+        "reason": "local service: HTTP 502; cached file: ENOENT: no such file or directory, open 'E:\\pyprojects\\tvbox-domestic\\data\\jars\\dc29a25f7393c2c3aa9187a57f708309.jar'; upstream: HTTP 403"
+      }
+    ]
+  }
+}

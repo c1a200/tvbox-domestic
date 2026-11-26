@@ -1,0 +1,64 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>TVBox 国内优选静态源</title>
+  <style>
+    :root { color-scheme: dark; --bg:#0b1020; --card:#141c31; --line:#293651; --text:#edf3ff; --muted:#9fb0cf; --accent:#57c7ff; --ok:#58d68d; }
+    * { box-sizing: border-box; }
+    body { margin:0; min-height:100vh; font:15px/1.6 "Segoe UI","Microsoft YaHei",sans-serif; color:var(--text); background:radial-gradient(circle at 20% 0%,#18325c 0,transparent 38%),var(--bg); }
+    main { width:min(1120px,calc(100% - 32px)); margin:40px auto 72px; }
+    h1 { margin:0 0 8px; font-size:clamp(28px,5vw,48px); letter-spacing:-.03em; }
+    .sub { color:var(--muted); margin:0 0 28px; }
+    .grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(170px,1fr)); gap:12px; margin:24px 0; }
+    .stat,.card { background:rgba(20,28,49,.88); border:1px solid var(--line); border-radius:16px; box-shadow:0 12px 40px rgba(0,0,0,.2); }
+    .stat { padding:16px; }
+    .stat b { display:block; font-size:26px; }
+    .stat span { color:var(--muted); }
+    .card { padding:20px; margin:14px 0; }
+    .config { display:flex; gap:10px; align-items:center; flex-wrap:wrap; }
+    .config input { flex:1 1 520px; min-width:0; padding:13px 14px; color:var(--text); background:#08101f; border:1px solid var(--line); border-radius:10px; }
+    button { cursor:pointer; border:0; border-radius:10px; padding:13px 18px; color:#04111f; background:var(--accent); font-weight:700; }
+    a { color:var(--accent); text-decoration:none; }
+    table { width:100%; border-collapse:collapse; overflow-wrap:anywhere; }
+    th,td { padding:9px 8px; border-bottom:1px solid var(--line); text-align:left; }
+    th { color:var(--muted); font-weight:600; }
+    .ok { color:var(--ok); }
+    code { color:#b9d8ff; }
+  </style>
+</head>
+<body>
+<main>
+  <h1>TVBox 国内优选静态源</h1>
+  <p class="sub">由国内独立实例完成聚合、测速与质量优选，结果静态发布到 GitHub Pages。</p>
+  <div class="grid">
+    <div class="stat"><b>735</b><span>已发布点播站点</span></div>
+    <div class="stat"><b>9</b><span>直播入口</span></div>
+    <div class="stat"><b>27</b><span>静态 JAR</span></div>
+    <div class="stat"><b class="ok">2026/11/26 21:50:43</b><span>生成时间（上海）</span></div>
+  </div>
+  <section class="card">
+    <h2>应用端配置地址</h2>
+    <p>TVBox 的配置地址请填写下面这个 JSON 链接，不要填写本页面。</p>
+    <div class="config">
+      <input id="config-url" readonly value="https://c1a200.github.io/tvbox-domestic/config.json">
+      <button type="button" onclick="navigator.clipboard.writeText(document.getElementById('config-url').value)">复制链接</button>
+      <a href="https://c1a200.github.io/tvbox-domestic/config.json">打开配置</a>
+    </div>
+  </section>
+  <section class="card">
+    <h2>直播入口</h2>
+    <table>
+      <thead><tr><th>名称</th><th>静态地址</th><th>频道</th><th>线路</th></tr></thead>
+      <tbody><tr><td>live</td><td><a href="https://c1a200.github.io/tvbox-domestic/live/2ad15e2e6b03d386.txt">2ad15e2e6b03d386.txt</a></td><td>1445</td><td>1558</td></tr><tr><td>SAO0</td><td><a href="https://c1a200.github.io/tvbox-domestic/live/0ad96a5d31734b1d.txt">0ad96a5d31734b1d.txt</a></td><td>427</td><td>488</td></tr><tr><td>SAO0</td><td><a href="https://c1a200.github.io/tvbox-domestic/live/e16630d92969fe3b.txt">e16630d92969fe3b.txt</a></td><td>427</td><td>488</td></tr><tr><td>Kimentanm</td><td><a href="https://c1a200.github.io/tvbox-domestic/live/9afb7ea3eaede986.txt">9afb7ea3eaede986.txt</a></td><td>47</td><td>44</td></tr><tr><td>综合</td><td><a href="https://c1a200.github.io/tvbox-domestic/live/46a656f4417e2c4d.txt">46a656f4417e2c4d.txt</a></td><td>107</td><td>101</td></tr><tr><td>24live</td><td><a href="https://c1a200.github.io/tvbox-domestic/live/5fabc035328dc0e4.txt">5fabc035328dc0e4.txt</a></td><td>472</td><td>441</td></tr><tr><td>YY轮播</td><td><a href="https://c1a200.github.io/tvbox-domestic/live/a80070047d71f47a.txt">a80070047d71f47a.txt</a></td><td>433</td><td>431</td></tr><tr><td>斗鱼一起看</td><td><a href="https://c1a200.github.io/tvbox-domestic/live/b42d6380e935f40e.txt">b42d6380e935f40e.txt</a></td><td>644</td><td>642</td></tr><tr><td>虎牙一起看</td><td><a href="https://c1a200.github.io/tvbox-domestic/live/ab938de16e0d3d1c.txt">ab938de16e0d3d1c.txt</a></td><td>1067</td><td>1065</td></tr></tbody>
+    </table>
+  </section>
+  <section class="card">
+    <h2>发布说明</h2>
+    <p>原配置共 759 个站点，发布 735 个；剔除 24 个依赖失效 JAR 或不可移植本地地址的站点。</p>
+    <p>此版本为静态快照。源聚合、测速和质量优选仍由国内实例更新；更新后重新发布静态文件即可。</p>
+  </section>
+</main>
+</body>
+</html>

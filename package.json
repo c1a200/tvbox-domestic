@@ -1,0 +1,42 @@
+{
+  "name": "tvbox-source-aggregator",
+  "version": "3.3.37",
+  "private": true,
+  "scripts": {
+    "dev:cf": "wrangler dev",
+    "deploy": "node scripts/deploy.js",
+    "build:node": "node scripts/build.js",
+    "build:apk": "node scripts/build-apk.js",
+    "start": "node scripts/start.js",
+    "publish:pages": "node scripts/publish-github-pages.cjs",
+    "typecheck": "tsc --noEmit",
+    "types": "wrangler types",
+    "release": "bash scripts/release.sh",
+    "release:patch": "bash scripts/release.sh patch",
+    "release:minor": "bash scripts/release.sh minor",
+    "release:major": "bash scripts/release.sh major",
+    "check:admin": "node scripts/check-admin-inline-scripts.js",
+    "check:quality": "node scripts/regression-quality-pool.cjs",
+    "check:routes": "node scripts/regression-routes.cjs",
+    "check:live": "node scripts/regression-live-manifest.cjs",
+    "check:dirty": "node scripts/regression-dirty-marker.cjs",
+    "check:channel-quality": "node scripts/regression-channel-quality.cjs"
+  },
+  "dependencies": {
+    "@hono/node-server": "^1.13.0",
+    "better-sqlite3": "^11.7.0",
+    "dotenv": "^16.4.0",
+    "hono": "^4.7.0",
+    "node-cron": "^3.0.3",
+    "undici": "^7.27.2"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^4.20260508.1",
+    "@types/better-sqlite3": "^7.6.12",
+    "@types/node": "^22.0.0",
+    "@types/node-cron": "^3.0.11",
+    "esbuild": "^0.24.0",
+    "typescript": "^5.7.0",
+    "wrangler": "^4.90.0"
+  }
+}
