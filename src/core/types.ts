@@ -385,6 +385,7 @@ export interface SearchQualityEntry {
   jarMd5Verified?: boolean;
   jarZipValid?: boolean;
   jarCached?: boolean;
+  jarProbedAt?: string;
   /** 0-1000 unified ranking score; higher is better. */
   qualityScore?: number;
   /** Confidence of the server-side assessment, 0-1. */

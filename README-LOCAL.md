@@ -21,23 +21,20 @@
 
 ## 本地托管
 
+本实例不安装开机自启动项。需要使用时由用户手动启动，不使用时可手动停止。
+
 ```powershell
 # 启动、停止、重启、状态
 powershell -ExecutionPolicy Bypass -File .\scripts\local-service.ps1 start
 powershell -ExecutionPolicy Bypass -File .\scripts\local-service.ps1 stop
 powershell -ExecutionPolicy Bypass -File .\scripts\local-service.ps1 restart
 powershell -ExecutionPolicy Bypass -File .\scripts\local-service.ps1 status
-
-# 安装或移除开机自启与局域网防火墙规则（需要管理员权限）
-powershell -ExecutionPolicy Bypass -File .\scripts\install-local-autostart.ps1 install
-powershell -ExecutionPolicy Bypass -File .\scripts\install-local-autostart.ps1 status
-powershell -ExecutionPolicy Bypass -File .\scripts\install-local-autostart.ps1 uninstall
 ```
 
 也可以直接运行 `start-local.cmd` 和 `stop-local.cmd`。
 
-开机自启任务以 `SYSTEM` 账户运行。安装脚本会把当前 Node.js 的绝对路径保存到
-`data\node-path.txt`，避免系统账户找不到用户级 Node.js 安装。
+服务的 Node.js 路径可通过 `TVBOX_NODE_EXE` 指定；未指定时会使用 `PATH` 中的
+`node`，或回退到常见的 Node.js 安装目录。
 
 ## 自动任务
 

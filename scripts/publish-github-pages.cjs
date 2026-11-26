@@ -9,21 +9,45 @@ const Database = require('better-sqlite3');
 const ROOT = path.resolve(__dirname, '..');
 const DATA_DIR = path.join(ROOT, 'data');
 const DOCS_DIR = path.join(ROOT, 'docs');
-const JARS_DIR = path.join(DOCS_DIR, 'jars');
-const LIVE_DIR = path.join(DOCS_DIR, 'live');
 
 const localBase = (process.env.PUBLISH_LOCAL_BASE || 'http://127.0.0.1:19010').replace(/\/+$/, '');
 const pagesBase = (process.env.PUBLISH_PAGES_BASE || 'https://c1a200.github.io/tvbox-domestic').replace(/\/+$/, '');
 const proxyUrl = process.env.PUBLISH_PROXY || '';
 const proxyDispatcher = proxyUrl ? new ProxyAgent(proxyUrl) : undefined;
+const STAGING_DIR = path.join(ROOT, `.docs-staging-${process.pid}`);
+const BACKUP_DIR = path.join(ROOT, `.docs-backup-${process.pid}`);
+const JARS_DIR = path.join(STAGING_DIR, 'jars');
+const LIVE_DIR = path.join(STAGING_DIR, 'live');
 
-const localJarPattern = /(?:https?:\/\/)?(?:192\.168\.110\.33|127\.0\.0\.1|localhost):19010\/jar\/([^;?#\s"'<>]+)(?:;md5;[^?#\s"'<>]+)?/gi;
-const localServerPattern = /(?:https?:\/\/)?(?:192\.168\.110\.33|127\.0\.0\.1|localhost):19010\//i;
+function escapeRegex(value) {
+  return String(value).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+const localBaseUrl = new URL(localBase);
+const localPort = localBaseUrl.port || (localBaseUrl.protocol === 'https:' ? '443' : '80');
+const localHosts = [
+  escapeRegex(localBaseUrl.hostname),
+  'localhost',
+  '127\\.0\\.0\\.1',
+  '192\\.168\\.110\\.33',
+  '10\\.(?:\\d{1,3}\\.){2}\\d{1,3}',
+  '192\\.168\\.(?:\\d{1,3}\\.)\\d{1,3}',
+  '172\\.(?:1[6-9]|2\\d|3[01])\\.(?:\\d{1,3}\\.)\\d{1,3}',
+].filter((host, index, list) => host && list.indexOf(host) === index).join('|');
+const localJarPattern = new RegExp(`(?:https?:\\/\\/)?(?:${localHosts}):${escapeRegex(localPort)}\\/jar\\/([^;?#\\s"'<>]+)(?:;md5;[^?#\\s"'<>]+)?`, 'gi');
+const localServerPattern = new RegExp(`(?:https?:\\/\\/)?(?:${localHosts}):${escapeRegex(localPort)}\\/`, 'i');
 
 function assertSafeOutputDir(dir) {
   const resolved = path.resolve(dir);
   if (resolved !== DOCS_DIR || !resolved.startsWith(`${ROOT}${path.sep}`)) {
     throw new Error(`Refusing to replace unexpected output directory: ${resolved}`);
+  }
+}
+
+function assertSafeGeneratedDir(dir, prefix) {
+  const resolved = path.resolve(dir);
+  if (path.dirname(resolved) !== ROOT || !path.basename(resolved).startsWith(prefix)) {
+    throw new Error(`Refusing to modify unexpected generated directory: ${resolved}`);
   }
 }
 
@@ -153,15 +177,35 @@ function rewriteLocalJarReferences(value, jarUrlByKey) {
   });
 }
 
+function localServiceUrl(value) {
+  try {
+    const parsed = new URL(String(value || ''));
+    const hostPattern = new RegExp(`^(?:${localHosts})$`, 'i');
+    if ((parsed.port || (parsed.protocol === 'https:' ? '443' : '80')) !== localPort || !hostPattern.test(parsed.hostname)) {
+      return null;
+    }
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
 function extractLocalLiveKey(url) {
-  const match = String(url || '').match(/^https?:\/\/(?:192\.168\.110\.33|127\.0\.0\.1|localhost):19010\/lives?\/([^/?#]+)/i);
-  return match ? match[1] : null;
+  const parsed = localServiceUrl(url);
+  if (!parsed) return null;
+  const pathname = parsed.pathname.replace(/\/+$/, '') || '/';
+  if (['/live', '/lives', '/live-config'].includes(pathname)) return 'aggregate';
+  const match = pathname.match(/^\/(?:live|lives)\/([^/]+)$/i);
+  return match ? decodeURIComponent(match[1]) : null;
 }
 
 async function fetchLiveText(key) {
-  const response = await request(`${localBase}/live/${encodeURIComponent(key)}`, { timeoutMs: 180000 });
+  const endpoint = key === 'aggregate'
+    ? `${localBase}/live`
+    : `${localBase}/live/${encodeURIComponent(key)}`;
+  const response = await request(endpoint, { timeoutMs: 180000 });
   if (!response.ok) {
-    throw new Error(`GET /live/${key} failed: HTTP ${response.status}`);
+    throw new Error(`GET ${new URL(endpoint).pathname} failed: HTTP ${response.status}`);
   }
   return response.text();
 }
@@ -260,14 +304,70 @@ function renderIndex(status) {
 `;
 }
 
+function validateStaticOutput(config, status) {
+  if (!Array.isArray(config.lives) || config.lives.length === 0) {
+    throw new Error('Refusing to publish a configuration without live entries');
+  }
+  if (!Array.isArray(status.lives) || status.lives.length === 0) {
+    throw new Error('Refusing to publish because no local live entry was exported');
+  }
+  const serialized = JSON.stringify(config);
+  if (localServerPattern.test(serialized)) {
+    throw new Error('Refusing to publish because the static config still contains a local service URL');
+  }
+  for (const live of status.lives) {
+    if (!live.channels || !live.urls) {
+      throw new Error(`Refusing to publish empty live output: ${live.key}`);
+    }
+    const filePath = path.join(LIVE_DIR, `${live.key}.txt`);
+    if (!fs.existsSync(filePath) || fs.statSync(filePath).size === 0) {
+      throw new Error(`Refusing to publish missing live file: ${live.key}.txt`);
+    }
+  }
+}
+
+function replacePublishedDirectory() {
+  assertSafeOutputDir(DOCS_DIR);
+  assertSafeGeneratedDir(STAGING_DIR, '.docs-staging-');
+  assertSafeGeneratedDir(BACKUP_DIR, '.docs-backup-');
+  const hadDocs = fs.existsSync(DOCS_DIR);
+  if (hadDocs) fs.renameSync(DOCS_DIR, BACKUP_DIR);
+  try {
+    fs.renameSync(STAGING_DIR, DOCS_DIR);
+  } catch (error) {
+    if (hadDocs && fs.existsSync(BACKUP_DIR) && !fs.existsSync(DOCS_DIR)) {
+      fs.renameSync(BACKUP_DIR, DOCS_DIR);
+    }
+    throw error;
+  }
+  if (hadDocs) fs.rmSync(BACKUP_DIR, { recursive: true, force: true });
+}
+
 async function main() {
   assertSafeOutputDir(DOCS_DIR);
-  fs.rmSync(DOCS_DIR, { recursive: true, force: true });
+  assertSafeGeneratedDir(STAGING_DIR, '.docs-staging-');
+  assertSafeGeneratedDir(BACKUP_DIR, '.docs-backup-');
+
+  console.log(`[config] ${localBase}/`);
+  const [config, serverStatus] = await Promise.all([
+    fetchJson(`${localBase}/`),
+    fetchJson(`${localBase}/status-data`, 30000),
+  ]);
+  if (serverStatus.dirty !== false) {
+    throw new Error('Refusing to publish while the local aggregation has pending changes (dirty=true)');
+  }
+
+  const localLives = (config.lives || [])
+    .map((live) => ({ live, key: extractLocalLiveKey(live.url) }))
+    .filter((item) => !!item.key);
+  if (localLives.length === 0) {
+    throw new Error('Refusing to publish because the root config has no local live entry');
+  }
+
+  fs.rmSync(STAGING_DIR, { recursive: true, force: true });
   fs.mkdirSync(JARS_DIR, { recursive: true });
   fs.mkdirSync(LIVE_DIR, { recursive: true });
 
-  console.log(`[config] ${localBase}/`);
-  const config = await fetchJson(`${localBase}/`);
   const originalSiteCount = Array.isArray(config.sites) ? config.sites.length : 0;
   const originalJarUrls = readOriginalJarUrls();
   const localJarKeys = collectLocalJarKeys(config);
@@ -348,6 +448,7 @@ async function main() {
     generatedAtLocal: now.toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai', hour12: false }),
     pagesBase,
     configUrl: `${pagesBase}/config.json`,
+    sourceDirty: serverStatus.dirty,
     sites: {
       original: originalSiteCount,
       published: publishedSites.length,
@@ -374,10 +475,13 @@ async function main() {
     },
   };
 
-  await fs.promises.writeFile(path.join(DOCS_DIR, 'config.json'), `${serializedConfig}\n`, 'utf8');
-  await fs.promises.writeFile(path.join(DOCS_DIR, 'status.json'), `${JSON.stringify(status, null, 2)}\n`, 'utf8');
-  await fs.promises.writeFile(path.join(DOCS_DIR, 'index.html'), renderIndex(status), 'utf8');
-  await fs.promises.writeFile(path.join(DOCS_DIR, '.nojekyll'), '', 'utf8');
+  validateStaticOutput(staticConfig, status);
+  await fs.promises.writeFile(path.join(STAGING_DIR, 'config.json'), `${serializedConfig}\n`, 'utf8');
+  await fs.promises.writeFile(path.join(STAGING_DIR, 'status.json'), `${JSON.stringify(status, null, 2)}\n`, 'utf8');
+  await fs.promises.writeFile(path.join(STAGING_DIR, 'index.html'), renderIndex(status), 'utf8');
+  await fs.promises.writeFile(path.join(STAGING_DIR, '.nojekyll'), '', 'utf8');
+
+  replacePublishedDirectory();
 
   console.log(`[done] ${publishedSites.length}/${originalSiteCount} sites, ${lives.length} live entries, ${jarUrlByKey.size}/${localJarKeys.size} local JARs`);
   console.log(`[url] ${status.configUrl}`);
@@ -387,6 +491,12 @@ async function main() {
 }
 
 main().catch((error) => {
+  try {
+    assertSafeGeneratedDir(STAGING_DIR, '.docs-staging-');
+    fs.rmSync(STAGING_DIR, { recursive: true, force: true });
+  } catch {
+    // Preserve the original publishing error.
+  }
   console.error(error.stack || error.message);
   process.exitCode = 1;
 });

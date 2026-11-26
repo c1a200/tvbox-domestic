@@ -58,7 +58,7 @@ function Get-NodeExecutable {
     }
   }
 
-  throw 'Node.js executable not found. Set TVBOX_NODE_EXE or reinstall autostart.'
+  throw 'Node.js executable not found. Set TVBOX_NODE_EXE or add node to PATH.'
 }
 
 function Get-ServiceProcess {

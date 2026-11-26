@@ -736,6 +736,8 @@ export async function runQualityGrading(
     markRun?: boolean;
     timezone?: string;
     onProgress?: (processed: number, total: number) => Promise<void> | void;
+    jarBudgetMs?: number;
+    onJarProgress?: (completed: number, total: number) => void;
   } = {},
 ): Promise<SearchQualitySnapshot> {
   const allSearchable = collectSearchableSites(sites);
@@ -769,7 +771,13 @@ export async function runQualityGrading(
   }
 
   const healthMap = options.healthMap ?? await loadHealthMap(storage);
-  const jarProbeMap = await probeJarHealth(storage, allSearchable, previousEntries, options.globalSpider);
+  const jarProbeMap = await probeJarHealth(
+    storage,
+    allSearchable,
+    previousEntries,
+    options.globalSpider,
+    { budgetMs: options.jarBudgetMs, onProgress: options.onJarProgress },
+  );
   const entries = buildQualityEntries(allSearchable, probeMap, previousEntries, healthMap, jarProbeMap, options.globalSpider);
   const snapshot = buildSnapshot(allSearchable.length, entries, allSearchable);
   await persistQualitySnapshot(storage, snapshot);

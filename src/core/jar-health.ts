@@ -23,8 +23,15 @@ export interface JarProbeResult {
 
 const JAR_PROBE_TIMEOUT_MS = 8000;
 const JAR_PROBE_MAX_BYTES = 8 * 1024 * 1024;
-const JAR_PROBE_CONCURRENCY = 3;
+const JAR_PROBE_CONCURRENCY = 6;
 const JAR_PROBE_CACHE_MS = 6 * 60 * 60 * 1000;
+const JAR_PROBE_FAILURE_CACHE_MS = 60 * 60 * 1000;
+const JAR_PROBE_DEFAULT_BUDGET_MS = 45 * 1000;
+
+export interface JarProbeHealthOptions {
+  budgetMs?: number;
+  onProgress?: (completed: number, total: number) => void;
+}
 
 function siteJarString(site: TVBoxSite, globalSpider?: string): string | null {
   const own = typeof site.jar === 'string' ? site.jar.trim() : '';
@@ -127,7 +134,18 @@ async function fetchJarProbe(url: string, timeoutMs = JAR_PROBE_TIMEOUT_MS): Pro
 
 function previousJarProbe(entry: SearchQualityEntry | undefined): JarProbeResult | null {
   if (!entry || !entry.jarProbeResult) return null;
-  return { key: entry.key, siteKey: entry.key, result: entry.jarProbeResult, speedMs: entry.jarSpeedMs ?? null, httpStatus: entry.jarHttpStatus, bytes: entry.jarBytes, md5Verified: entry.jarMd5Verified, zipValid: entry.jarZipValid, cached: entry.jarCached };
+  return {
+    key: entry.key,
+    siteKey: entry.key,
+    result: entry.jarProbeResult,
+    speedMs: entry.jarSpeedMs ?? null,
+    httpStatus: entry.jarHttpStatus,
+    bytes: entry.jarBytes,
+    md5Verified: entry.jarMd5Verified,
+    zipValid: entry.jarZipValid,
+    cached: entry.jarCached,
+    probedAt: entry.jarProbedAt,
+  };
 }
 
 export function isRemoteJarSite(site: TVBoxSite, globalSpider?: string): boolean {
@@ -145,11 +163,13 @@ export async function probeJarHealth(
   sites: TVBoxSite[],
   previousEntries: Map<string, SearchQualityEntry> = new Map(),
   globalSpider?: string,
+  options: JarProbeHealthOptions = {},
 ): Promise<Map<string, JarProbeResult>> {
   const resultMap = new Map<string, JarProbeResult>();
   let readyKeys = new Set<string>();
   try { readyKeys = await loadJarReadyKeys(storage); } catch {}
-  const tasks: Array<{ site: TVBoxSite; url: string; key: string | null; raw: string; cached: boolean }> = [];
+  type JarSiteTask = { site: TVBoxSite; key: string | null; raw: string; cached: boolean };
+  const tasksByUrl = new Map<string, JarSiteTask[]>();
   for (const site of sites) {
     if (!hasRemoteJar(site, globalSpider)) continue;
     const raw = siteJarString(site, globalSpider);
@@ -162,40 +182,79 @@ export async function probeJarHealth(
       resultMap.set(site.key, { ...previous, cached: true });
       continue;
     }
-    if (previous && previous.probedAt && previous.result === 'ok' && Date.now() - Date.parse(previous.probedAt) < JAR_PROBE_CACHE_MS) {
-      resultMap.set(site.key, { ...previous, cached });
-      continue;
+    if (previous?.probedAt && previous.result !== 'not_probed') {
+      const probedAtMs = Date.parse(previous.probedAt);
+      const cacheMs = previous.result === 'ok' ? JAR_PROBE_CACHE_MS : JAR_PROBE_FAILURE_CACHE_MS;
+      if (Number.isFinite(probedAtMs) && Date.now() - probedAtMs < cacheMs) {
+        resultMap.set(site.key, { ...previous, cached });
+        continue;
+      }
     }
-    tasks.push({ site, url: parsed.url, key, raw, cached });
+    const task: JarSiteTask = { site, key, raw, cached };
+    const group = tasksByUrl.get(parsed.url);
+    if (group) group.push(task);
+    else tasksByUrl.set(parsed.url, [task]);
   }
 
+  const tasks = [...tasksByUrl.entries()];
+  const deadline = Date.now() + Math.max(1_000, options.budgetMs ?? JAR_PROBE_DEFAULT_BUDGET_MS);
   let cursor = 0;
+  let completed = 0;
+  const processedUrls = new Set<string>();
   const workers = Array.from({ length: Math.min(JAR_PROBE_CONCURRENCY, tasks.length) }, async () => {
     while (cursor < tasks.length) {
-      const task = tasks[cursor++];
-      const probe = await fetchJarProbe(task.url);
-      const parsed = parseSpiderString(task.raw);
-      const md5Ok = parsed.md5 && probe.bytes ? md5Hex(probe.bytes).toLowerCase() === parsed.md5.trim().toLowerCase() : undefined;
-      const zipValid = probe.bytes ? isValidZip(probe.bytes) : undefined;
-      const result: JarProbeResult = {
-        key: task.key || task.site.key,
-        siteKey: task.site.key,
-        result: probe.result,
-        speedMs: probe.speedMs,
-        httpStatus: probe.status,
-        bytes: probe.bytes?.byteLength,
-        md5Verified: md5Ok,
-        zipValid,
-        cached: task.cached,
-        message: probe.message,
-        probedAt: new Date().toISOString(),
-      };
-      // MD5 是权威声明；明确不匹配时提高降级程度，但仍保留给客户端作最后判断。
-      if (result.result === 'ok' && md5Ok === false) result.result = 'error';
-      resultMap.set(task.site.key, result);
+      if (Date.now() >= deadline) break;
+      const next = tasks[cursor++];
+      if (!next) break;
+      const [url, members] = next;
+      processedUrls.add(url);
+      const probe = await fetchJarProbe(url);
+      const probedAt = new Date().toISOString();
+      for (const task of members) {
+        const parsed = parseSpiderString(task.raw);
+        const md5Ok = parsed.md5 && probe.bytes ? md5Hex(probe.bytes).toLowerCase() === parsed.md5.trim().toLowerCase() : undefined;
+        const zipValid = probe.bytes ? isValidZip(probe.bytes) : undefined;
+        const result: JarProbeResult = {
+          key: task.key || task.site.key,
+          siteKey: task.site.key,
+          result: probe.result,
+          speedMs: probe.speedMs,
+          httpStatus: probe.status,
+          bytes: probe.bytes?.byteLength,
+          md5Verified: md5Ok,
+          zipValid,
+          cached: task.cached,
+          message: probe.message,
+          probedAt,
+        };
+        // MD5 是权威声明；明确不匹配时提高降级程度，但仍保留给客户端作最后判断。
+        if (result.result === 'ok' && md5Ok === false) result.result = 'error';
+        resultMap.set(task.site.key, result);
+      }
+      completed += 1;
+      options.onProgress?.(completed, tasks.length);
     }
   });
   await Promise.all(workers);
+
+  // 预算耗尽时保留已有结论，避免因为一个慢 JAR 阻塞整轮聚合。
+  for (const [url, members] of tasks) {
+    if (processedUrls.has(url)) continue;
+    for (const task of members) {
+      if (resultMap.has(task.site.key)) continue;
+      const previous = previousJarProbe(previousEntries.get(task.site.key));
+      resultMap.set(task.site.key, previous
+        ? { ...previous, cached: task.cached, message: previous.message || 'probe-budget-exceeded' }
+        : {
+            key: task.key || task.site.key,
+            siteKey: task.site.key,
+            result: 'not_probed',
+            speedMs: null,
+            cached: task.cached,
+            message: 'probe-budget-exceeded',
+          });
+    }
+  }
   return resultMap;
 }
 
@@ -210,6 +269,7 @@ export function applyJarProbeToEntry(entry: SearchQualityEntry, probe: JarProbeR
     jarMd5Verified: probe.md5Verified,
     jarZipValid: probe.zipValid,
     jarCached: probe.cached,
+    jarProbedAt: probe.probedAt,
   };
 }
 

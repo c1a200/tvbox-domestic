@@ -27,6 +27,7 @@ const AGG_PHASE_PATTERNS: Array<[RegExp, string]> = [
   [/^Step 5\.5:/, 'name-transform'],
   [/^Step 6:/, 'site-probe'],
   [/^Step 6\.2:/, 'dedup'],
+  [/^Step 6\.4:/, 'quality-grading'],
   [/^Step 6\.5:/, 'live-merge'],
   [/^Step 6\.8:/, 'group-order'],
   [/^Step 6\.9:/, 'config-center'],

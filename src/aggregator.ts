@@ -388,6 +388,7 @@ async function _runAggregation(storage: Storage, config: AppConfig, startTime: n
   // history without leaking back into distribution.
   if (merged.sites && merged.sites.length > 0) {
     try {
+      logger.info('aggregation', 'Step 6.4: quality-grading');
       const healthMap = await loadSiteHealthMap(storage);
       const snapshot = await runQualityGrading(storage, merged.sites, {
         probeMap: siteProbeMap,
@@ -395,6 +396,12 @@ async function _runAggregation(storage: Storage, config: AppConfig, startTime: n
         globalSpider: merged.spider,
         markRun: false,
         timezone: config.qualityTimezone,
+        jarBudgetMs: 240_000,
+        onJarProgress: (completed, total) => {
+          if (completed === total || completed % 25 === 0) {
+            logger.infoFields('aggregation', 'Step 6.4: jar-probe-progress', { completed, total });
+          }
+        },
       });
       logger.infoFields('aggregation', 'quality-grading', {
         total: snapshot.total,
