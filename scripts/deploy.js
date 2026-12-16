@@ -10,9 +10,24 @@ const pkg = require(pkgPath);
 const version = pkg.version;
 
 let commit = 'unknown';
-try {
-  commit = execSync('git rev-parse --short HEAD', { encoding: 'utf-8' }).trim();
-} catch {}
+const injectedCommit = [
+  process.env.GIT_COMMIT,
+  process.env.GITHUB_SHA,
+  process.env.RENDER_GIT_COMMIT,
+  process.env.CF_PAGES_COMMIT_SHA,
+  process.env.VERCEL_GIT_COMMIT_SHA,
+]
+  .map((value) => (value || '').trim())
+  .filter((value) => value && value.toLowerCase() !== 'unknown')
+  .find(Boolean)
+  ?.slice(0, 7) || '';
+if (injectedCommit) {
+  commit = injectedCommit;
+} else {
+  try {
+    commit = execSync('git rev-parse --short HEAD', { encoding: 'utf-8' }).trim();
+  } catch {}
+}
 
 const originalWrangler = fs.readFileSync(wranglerPath, 'utf-8');
 

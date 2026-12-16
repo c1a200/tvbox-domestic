@@ -2,15 +2,20 @@
 
 import type { TVBoxConfig, TVBoxSite } from './types';
 import type { Storage } from '../storage/interface';
+import { validateJarBytes } from './jar-validation';
 
 const KV_JAR_PREFIX = 'jar:';
 export const KV_JAR_READY_INDEX = 'jar_ready_index';
+export const KV_JAR_URL_INDEX = 'jar_url_index';
 export const KV_JAR_BIN_PREFIX = 'jar_bin:';
 // 启动裁剪只认已完成的预取结果。这个标记与二进制分开保存，便于 Render 用本地文件快速判断。
 export const JAR_CACHE_READY_VERSION = 'ready-v1';
+const JAR_URL_INDEX_VERSION = 'jar-url-index-v1';
 const JAR_PREFETCH_CONCURRENCY = 3;
 const JAR_PREFETCH_TIMEOUT_MS = 8000;
 const JAR_PREFETCH_MAX_BYTES = 8 * 1024 * 1024;
+export const JAR_PREFETCH_CF_MAX_ENTRIES = 8;
+export const JAR_PREFETCH_NODE_MAX_ENTRIES = 64;
 
 /**
  * 解析 spider/jar 字符串
@@ -75,7 +80,7 @@ function buildRewrittenSpider(
   const key = urlKeyMap.get(parsed.url);
   if (!key) return null;
 
-  const proxyUrl = `${workerBaseUrl.replace(/\/$/, '')}/jar/${key}`;
+  const proxyUrl = `${workerBaseUrl.replace(/\/$/, '')}/jar/${encodeURIComponent(key)}.jar`;
   if (parsed.md5) {
     return `${parsed.prefix}${proxyUrl};md5;${parsed.md5}`;
   }
@@ -92,6 +97,72 @@ function buildRewrittenSpider(
 export interface JarEntry {
   key: string;
   url?: string;
+  md5?: string | null;
+}
+
+interface JarUrlIndex {
+  version: string;
+  updatedAt: string;
+  mappings: Record<string, string>;
+}
+
+function parseJarUrlIndex(raw: string | null): JarUrlIndex {
+  const empty: JarUrlIndex = {
+    version: JAR_URL_INDEX_VERSION,
+    updatedAt: '',
+    mappings: {},
+  };
+  if (!raw) return empty;
+  try {
+    const parsed = JSON.parse(raw) as Partial<JarUrlIndex>;
+    if (parsed.version !== JAR_URL_INDEX_VERSION) return empty;
+    if (!parsed.mappings || typeof parsed.mappings !== 'object' || Array.isArray(parsed.mappings)) {
+      return empty;
+    }
+    const mappings: Record<string, string> = {};
+    for (const [key, value] of Object.entries(parsed.mappings)) {
+      if (!key || typeof value !== 'string' || !/^https?:\/\//i.test(value)) continue;
+      mappings[key] = value;
+    }
+    return {
+      version: JAR_URL_INDEX_VERSION,
+      updatedAt: typeof parsed.updatedAt === 'string' ? parsed.updatedAt : '',
+      mappings,
+    };
+  } catch {
+    return empty;
+  }
+}
+
+let jarUrlIndexWriteQueue: Promise<void> = Promise.resolve();
+
+async function updateJarUrlIndex(storage: Storage, entries: JarEntry[]): Promise<void> {
+  const unique = new Map<string, string>();
+  for (const entry of entries) {
+    if (entry.key && typeof entry.url === 'string' && /^https?:\/\//i.test(entry.url)) {
+      unique.set(entry.key, entry.url);
+    }
+  }
+  if (unique.size === 0) return;
+
+  // 与 ready index 相同：实例内串行，重新读取并只增不减；已有 key 的原始 URL 不覆盖。
+  const run = jarUrlIndexWriteQueue.catch(() => {}).then(async () => {
+    const current = parseJarUrlIndex(await storage.get(KV_JAR_URL_INDEX));
+    let changed = false;
+    for (const [key, url] of unique) {
+      if (Object.prototype.hasOwnProperty.call(current.mappings, key)) continue;
+      current.mappings[key] = url;
+      changed = true;
+    }
+    if (!changed) return;
+    await storage.put(KV_JAR_URL_INDEX, JSON.stringify({
+      version: JAR_URL_INDEX_VERSION,
+      updatedAt: new Date().toISOString(),
+      mappings: current.mappings,
+    } satisfies JarUrlIndex));
+  });
+  jarUrlIndexWriteQueue = run.catch(() => {});
+  return run;
 }
 
 export async function rewriteJarUrls(
@@ -102,8 +173,11 @@ export async function rewriteJarUrls(
 ): Promise<TVBoxConfig> {
   // Step 1: 收集所有唯一 JAR URL
   const uniqueJars = new Map<string, { md5: string | null }>(); // url → {md5}
+  const hasInheritedGlobalSpider = (config.sites || []).some(
+    (site) => site.type === 3 && !site.jar?.trim(),
+  );
 
-  if (config.spider) {
+  if (config.spider && hasInheritedGlobalSpider) {
     const parsed = parseSpiderString(config.spider);
     if (parsed.url.startsWith('http://') || parsed.url.startsWith('https://')) {
       if (!parsed.url.includes('jsdelivr.net') && !parsed.url.includes('gitmirror.com')) {
@@ -141,12 +215,18 @@ export async function rewriteJarUrls(
     console.log(`[jar-proxy] Mapped ${key} → ${url.substring(0, 60)}...`);
   }
 
+  const jarEntries = [...urlKeyMap.entries()].map(([url, key]) => ({
+    key,
+    url,
+    md5: uniqueJars.get(url)?.md5 || null,
+  }));
+  await updateJarUrlIndex(storage, jarEntries);
   console.log(`[jar-proxy] Wrote ${urlKeyMap.size} KV mappings`);
 
   // Step 3: 纯内存改写
   const result = { ...config };
 
-  if (result.spider) {
+  if (result.spider && hasInheritedGlobalSpider) {
     const rewritten = buildRewrittenSpider(result.spider, workerBaseUrl, urlKeyMap);
     if (rewritten) result.spider = rewritten;
   }
@@ -160,9 +240,7 @@ export async function rewriteJarUrls(
     });
   }
 
-  options.onJarEntries?.(
-    [...urlKeyMap.entries()].map(([url, key]) => ({ key, url })),
-  );
+  options.onJarEntries?.(jarEntries);
 
   console.log(`[jar-proxy] Rewrote ${urlKeyMap.size} unique JAR URLs across config`);
   return result;
@@ -187,7 +265,9 @@ export function collectJarEntriesForSites(sites: TVBoxSite[], globalSpider?: str
   for (const site of sites || []) {
     if (site.type !== 3) continue;
     const key = getJarKeyForSite(site, globalSpider);
-    if (key && !entries.has(key)) entries.set(key, { key });
+    if (!key || entries.has(key)) continue;
+    const source = site.jar?.trim() ? site.jar : globalSpider;
+    entries.set(key, { key, md5: source ? parseSpiderString(source).md5 : null });
   }
   return [...entries.values()];
 }
@@ -254,6 +334,21 @@ export async function markJarReady(storage: Storage, key: string): Promise<void>
   await updateReadyIndex(storage, [key]);
 }
 
+export async function removeJarReady(storage: Storage, key: string): Promise<void> {
+  if (!key) return;
+  const run = readyIndexWriteQueue.catch(() => {}).then(async () => {
+    const current = parseReadyIndex(await storage.get(KV_JAR_READY_INDEX));
+    if (!current.keys.includes(key)) return;
+    await storage.put(KV_JAR_READY_INDEX, JSON.stringify({
+      version: JAR_CACHE_READY_VERSION,
+      updatedAt: new Date().toISOString(),
+      keys: current.keys.filter((candidate) => candidate !== key),
+    } satisfies JarReadyIndex));
+  });
+  readyIndexWriteQueue = run.catch(() => {});
+  return run;
+}
+
 async function fetchJarBytes(url: string): Promise<Uint8Array | null> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), JAR_PREFETCH_TIMEOUT_MS);
@@ -286,15 +381,19 @@ export async function prefetchJarBinaries(
   options: {
     writeBinary?: (key: string, bytes: Uint8Array) => Promise<void>;
     concurrency?: number;
+    maxEntries?: number;
   } = {},
 ): Promise<void> {
   const unique = new Map(entries.map((entry) => [entry.key, entry]));
   const ready = await loadJarReadyKeys(storage);
-  const pending = [...unique.values()].filter((entry) => {
+  let pending = [...unique.values()].filter((entry) => {
     if (!entry.key || ready.has(entry.key)) return false;
     if (entry.url && /\/jar\//i.test(entry.url)) return false;
     return true;
   });
+  if (options.maxEntries !== undefined && Number.isFinite(options.maxEntries)) {
+    pending = pending.slice(0, Math.max(0, Math.floor(options.maxEntries)));
+  }
   if (pending.length === 0) {
     console.log('[jar-proxy] Prefetch: all JARs already ready');
     return;
@@ -310,6 +409,17 @@ export async function prefetchJarBinaries(
       if (!url) continue;
       const bytes = await fetchJarBytes(url);
       if (!bytes) continue;
+      const validation = validateJarBytes(
+        bytes,
+        entry.md5 || (isMd5Key(entry.key) ? entry.key : null),
+      );
+      if (!validation.valid) {
+        console.log(
+          `[jar-proxy] Prefetch rejected ${entry.key}: zip=${validation.zipValid} md5=${validation.md5Verified}`,
+        );
+        await removeJarReady(storage, entry.key).catch(() => {});
+        continue;
+      }
       try {
         if (options.writeBinary) {
           await options.writeBinary(entry.key, bytes);
@@ -335,7 +445,21 @@ export async function prefetchJarBinaries(
  * 从 KV 查询 JAR key 对应的原始 URL
  */
 export async function lookupJarUrl(key: string, storage: Storage): Promise<string | null> {
-  return storage.get(`${KV_JAR_PREFIX}${key}`);
+  const direct = await storage.get(`${KV_JAR_PREFIX}${key}`);
+  if (direct) return direct;
+  const indexed = parseJarUrlIndex(await storage.get(KV_JAR_URL_INDEX)).mappings[key];
+  if (!indexed) return null;
+  if (storage.localWriteBackfill) {
+    try {
+      await storage.put(`${KV_JAR_PREFIX}${key}`, indexed);
+    } catch (error: unknown) {
+      console.warn(
+        `[jar-proxy] Failed to restore local mapping ${key}:`,
+        error instanceof Error ? error.message : String(error),
+      );
+    }
+  }
+  return indexed;
 }
 
 /**
@@ -343,8 +467,11 @@ export async function lookupJarUrl(key: string, storage: Storage): Promise<strin
  * 这些后缀属于 spider 描述，不是 KV 中的 JAR key。
  */
 export function normalizeJarRequestKey(rawKey: string): string {
-  const suffixIndex = rawKey.search(/;(?:md5|pk);/i);
-  return suffixIndex >= 0 ? rawKey.substring(0, suffixIndex) : rawKey;
+  let key = rawKey.trim();
+  const suffixIndex = key.search(/;(?:md5|pk)(?:;|$)/i);
+  if (suffixIndex >= 0) key = key.substring(0, suffixIndex);
+  if (/\.jar$/i.test(key)) key = key.slice(0, -4);
+  return key;
 }
 
 /**

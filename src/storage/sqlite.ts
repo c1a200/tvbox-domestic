@@ -6,6 +6,7 @@ import { existsSync, mkdirSync } from 'fs';
 import { dirname } from 'path';
 
 export class SQLiteStorage implements Storage {
+  readonly localWriteBackfill = true;
   private db: Database.Database;
   private stmtGet: Database.Statement;
   private stmtPut: Database.Statement;

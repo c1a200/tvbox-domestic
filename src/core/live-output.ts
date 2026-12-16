@@ -43,7 +43,7 @@ import { loadPublishedSpeedMap } from './live-speed-store';
  * 分类、目录分页、频道名归一、验真/后备选择策略等会改变最终 TXT 的
  * 逻辑发生变化时必须递增，否则持久化指纹不变，线上会继续命中旧 runtime TXT。
  */
-const LIVE_OUTPUT_FORMAT_VERSION = 18;
+const LIVE_OUTPUT_FORMAT_VERSION = 20;
 
 export interface RebuildLiveOutputOptions {
   reason?: string;
@@ -64,6 +64,12 @@ export interface SelectedLiveGroups {
   groups: TVBoxLiveGroup[];
   selected: LiveProxyManifestEntry[];
   labels: string[];
+  sourceTexts: SelectedLiveSourceText[];
+}
+
+export interface SelectedLiveSourceText {
+  key: string;
+  text: string;
 }
 
 function parseGroups(raw: string | null): TVBoxLiveGroup[] {
@@ -122,11 +128,33 @@ export async function computeLiveOutputFingerprint(
   storage: Storage,
   policy?: LiveDistributionPolicy,
 ): Promise<string> {
-  const current = policy || toLiveDistributionPolicy(await loadLiveDistribution(storage));
+  const current = normalizeLiveDistributionPolicy(
+    policy || toLiveDistributionPolicy(await loadLiveDistribution(storage)),
+  );
   return fingerprint(storage, current);
 }
 
-async function fingerprint(storage: Storage, policy: LiveDistributionPolicy): Promise<string> {
+async function loadSelectedLiveSourceTexts(
+  storage: Storage,
+  policy: LiveDistributionPolicy,
+): Promise<SelectedLiveSourceText[]> {
+  const normalizedPolicy = normalizeLiveDistributionPolicy(policy);
+  const candidates = (await listAllLiveProxyEntries(storage)).filter(isLiveProxyEntryDistributable);
+  const selected = selectLiveDistribution(candidates, normalizedPolicy);
+  return Promise.all(
+    selected.map(async (entry) => ({
+      key: entry.key,
+      text: (await storage.get(`${KV_LIVE_TEXT_PREFIX}${entry.key}`)) || '',
+    })),
+  );
+}
+
+async function fingerprint(
+  storage: Storage,
+  policy: LiveDistributionPolicy,
+  sourceTextsOverride?: readonly SelectedLiveSourceText[],
+): Promise<string> {
+  const normalizedPolicy = normalizeLiveDistributionPolicy(policy);
   const [
     manifestRaw,
     mergedTreeRaw,
@@ -136,6 +164,7 @@ async function fingerprint(storage: Storage, policy: LiveDistributionPolicy): Pr
     modeRaw,
     disabledRaw,
     ignoreAggregatedRaw,
+    sourceTexts,
   ] = await Promise.all([
     storage.get('live_proxy_manifest'),
     storage.get(KV_CHANNEL_MERGED_TREE),
@@ -145,6 +174,9 @@ async function fingerprint(storage: Storage, policy: LiveDistributionPolicy): Pr
     storage.get(KV_LIVE_MERGE_MODE),
     storage.get(KV_LIVE_DISABLED),
     storage.get(KV_IGNORE_AGGREGATED_LIVES),
+    sourceTextsOverride
+      ? Promise.resolve([...sourceTextsOverride])
+      : loadSelectedLiveSourceTexts(storage, normalizedPolicy),
   ]);
   const mode = modeRaw || 'separated';
   // During a full evaluation the working cache changes repeatedly, while the
@@ -157,10 +189,11 @@ async function fingerprint(storage: Storage, policy: LiveDistributionPolicy): Pr
     String(LIVE_OUTPUT_FORMAT_VERSION),
     disabledRaw || 'false',
     ignoreAggregatedRaw || 'false',
-    stablePolicyKey(policy),
+    stablePolicyKey(normalizedPolicy),
     parseLiveProxyManifest(manifestRaw)?.signature || manifestRaw || '',
     [mergedTreeRaw || '', candidatePoolRaw || ''].join('\n'),
     speedRaw,
+    sourceTexts.map(({ key, text }) => JSON.stringify([key, text])).join('\n'),
   ].join('\n');
   const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text));
   return Array.from(new Uint8Array(digest).slice(0, 16))
@@ -230,13 +263,20 @@ export async function selectLiveGroupsForPolicy(
   candidateGroups: TVBoxLiveGroup[],
   policy: LiveDistributionPolicy,
 ): Promise<SelectedLiveGroups> {
+  const normalizedPolicy = normalizeLiveDistributionPolicy(policy);
   const candidates = (await listAllLiveProxyEntries(storage)).filter(isLiveProxyEntryDistributable);
-  const selected = selectLiveDistribution(candidates, policy);
+  const selected = selectLiveDistribution(candidates, normalizedPolicy);
   const labels = selected
     .map((entry) => liveProxyEntryLabel(entry, candidateGroups))
     .filter((label): label is string => Boolean(label));
   const selectedLabels = new Set(
     labels.map((label) => normalizeSourceLabelKey(label)).filter(Boolean),
+  );
+  const sourceTexts = await Promise.all(
+    selected.map(async (entry) => ({
+      key: entry.key,
+      text: (await storage.get(`${KV_LIVE_TEXT_PREFIX}${entry.key}`)) || '',
+    })),
   );
 
   // CF 的 live_txt:<key> 已是单源、可下发的裸 URL 文本。按选中质量顺序建立
@@ -244,8 +284,7 @@ export async function selectLiveGroupsForPolicy(
   // 避免标签分支提前返回而漏掉已选中的裸 URL 源。
   const rankByBareUrl = new Map<string, number>();
   const selectedSourceGroups: TVBoxLiveGroup[] = [];
-  for (const [rank, entry] of selected.entries()) {
-    const text = await storage.get(`${KV_LIVE_TEXT_PREFIX}${entry.key}`);
+  for (const [rank, { text }] of sourceTexts.entries()) {
     if (!text || !text.includes('#genre#')) continue;
     const parsed = parseLiveGroupsFromTxt(text);
     if (parsed.length === 0) continue;
@@ -271,7 +310,7 @@ export async function selectLiveGroupsForPolicy(
       selectedSourceGroups,
     ]);
     const filtered = filterAndOrderGroupsBySource(mappingGroups, rankByBareUrl, selectedLabels);
-    if (filtered.length > 0) return { groups: filtered, selected, labels };
+    if (filtered.length > 0) return { groups: filtered, selected, labels, sourceTexts };
   }
 
   // 候选树缺失或与单源文本短暂不一致时，直接用已选中源的文本恢复。
@@ -281,10 +320,11 @@ export async function selectLiveGroupsForPolicy(
       groups: filterAndOrderGroupsBySource(selectedSourceGroups, rankByBareUrl, selectedLabels),
       selected,
       labels,
+      sourceTexts,
     };
   }
 
-  return { groups: [], selected, labels };
+  return { groups: [], selected, labels, sourceTexts };
 }
 
 async function buildSnapshot(
@@ -327,7 +367,7 @@ async function buildSnapshot(
     throw new Error('Live output rebuild produced invalid TXT');
   }
 
-  const fp = await fingerprint(storage, normalizedPolicy);
+  const fp = await fingerprint(storage, normalizedPolicy, selection.sourceTexts);
   const version = `${liveMergeMode}:${fp}`;
 
   const previousTree = await storage.get(KV_CHANNEL_RUNTIME_TREE);

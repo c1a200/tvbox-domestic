@@ -20,9 +20,11 @@ function bundle(entry, outfile, expose) {
 
 bundle('src/core/merger.ts', 'merger.cjs', 'true');
 bundle('src/core/client-auth-store.ts', 'client-auth.cjs', 'true');
+bundle('src/core/parser.ts', 'parser.cjs', 'true');
 
 const { mergeConfigs } = require(path.join(outDir, 'merger.cjs'));
 const { normalizeClientDistributionConfig, findClientAuthCode } = require(path.join(outDir, 'client-auth.cjs'));
+const { normalizeConfig } = require(path.join(outDir, 'parser.cjs'));
 
 function assert(condition, message) {
   if (!condition) throw new Error(message);
@@ -75,6 +77,34 @@ const distinctType = mergeConfigs([
   sourced('上游B', ['上游B'], [{ ...base, type: 3, jar: 'https://a.example/a.jar' }]),
 ]);
 assert(distinctType.config.sites.length === 2, 'different type must not merge');
+
+const normalizedUrls = normalizeConfig({
+  sourceName: 'parser test',
+  sourceUrl: 'https://config.example/box/config.json',
+  config: {
+    sites: [
+      { key: 'absolute-bare', name: 'Absolute bare', type: 0, api: 'https://360zy.com/api.php/provide/vod?' },
+      { key: 'relative-bare', name: 'Relative bare', type: 1, api: './api.php?' },
+      { key: 'query', name: 'Query', type: 0, api: 'https://query.example/list?ac=list&pg=2', searchable: 1 },
+      { key: 'trailing-slash', name: 'Slash', type: 1, api: 'https://slash.example/vod/' },
+      { key: 'placeholder', name: 'Placeholder', type: 1, api: 'https://token.example/{{TOKEN}}?' },
+      { key: 'type3', name: 'Type 3', type: 3, api: 'https://plugin.example/app.js?' },
+    ],
+  },
+});
+const normalizedSites = new Map(normalizedUrls.config.sites.map((site) => [site.key, site]));
+assert(normalizedSites.get('absolute-bare').api === 'https://360zy.com/api.php/provide/vod',
+  'absolute type 0 API must drop only the trailing bare question mark');
+assert(normalizedSites.get('relative-bare').api === 'https://config.example/box/api.php',
+  'relative type 1 API must resolve and drop only the trailing bare question mark');
+assert(normalizedSites.get('query').api === 'https://query.example/list?ac=list&pg=2',
+  'normal API query parameters must be preserved');
+assert(normalizedSites.get('trailing-slash').api === 'https://slash.example/vod/',
+  'normal API trailing slash must be preserved');
+assert(normalizedSites.get('placeholder').api === 'https://token.example/{{TOKEN}}?',
+  'placeholder API URLs must remain untouched');
+assert(normalizedSites.get('type3').api === 'https://plugin.example/app.js?',
+  'type 3 API values must not be rewritten by the standard API normalizer');
 
 const extObjectReordered = mergeConfigs([
   sourced('上游A', ['上游A'], [{ ...base, ext: { z: 1, nested: { b: 2, a: 1 } } }]),
@@ -156,6 +186,44 @@ assert(conflictingLimits.authCodes[0].maxSites === 2, 'current maxSites must win
   assert(isHardJarProbeFailure({ key: 'jar-410', siteKey: 'jar-410', result: 'error', speedMs: null, httpStatus: 410 }), 'JAR 410 must remain a hard failure');
   assert(!isHardJarProbeFailure({ key: 'jar-401', siteKey: 'jar-401', result: 'error', speedMs: null, httpStatus: 401 }), 'JAR 401 must remain client-verifiable');
   assert(!isHardJarProbeFailure({ key: 'jar-403', siteKey: 'jar-403', result: 'error', speedMs: null, httpStatus: 403 }), 'JAR 403 must remain client-verifiable');
+  assert(isHardJarProbeFailure({ key: 'jar-md5', siteKey: 'jar-md5', result: 'error', speedMs: null, httpStatus: 200, zipValid: true, md5Verified: false }), 'complete ZIP with MD5 mismatch must be excluded');
+  assert(!isHardJarProbeFailure({ key: 'jar-placeholder', siteKey: 'jar-placeholder', result: 'error', speedMs: null, httpStatus: 200, zipValid: false, md5Verified: false }), 'non-ZIP placeholder metadata must remain untestable');
+  const migratedQuality = await loadQualitySnapshot({
+    async get(key) {
+      if (key !== 'search_quality_pool') return null;
+      return JSON.stringify({
+        updatedAt: new Date().toISOString(),
+        entries: [
+          {
+            key: 'corrupt-jar',
+            grade: 'usable',
+            result: 'ok',
+            jarProbeResult: 'error',
+            jarHttpStatus: 200,
+            jarZipValid: true,
+            jarMd5Verified: false,
+          },
+          {
+            key: 'placeholder-jar',
+            grade: 'unusable',
+            result: 'not_probed',
+            jarProbeResult: 'error',
+            jarHttpStatus: 200,
+            jarZipValid: false,
+            jarMd5Verified: false,
+          },
+        ],
+      });
+    },
+    async put() {},
+  });
+  const migratedJarEntries = new Map(migratedQuality.entries.map((entry) => [entry.key, entry]));
+  assert(migratedJarEntries.get('corrupt-jar').grade === 'unusable',
+    'loading a historical snapshot must migrate confirmed MD5-corrupt JARs to unusable');
+  assert(migratedJarEntries.get('corrupt-jar').failureKind === 'invalid',
+    'confirmed JAR corruption must also migrate failureKind to invalid');
+  assert(migratedJarEntries.get('placeholder-jar').grade === 'untestable',
+    'historical non-ZIP metadata must still migrate to untestable');
   const persisted = new Map();
   const storage = {
     async get(key) { return persisted.has(key) ? persisted.get(key) : null; },

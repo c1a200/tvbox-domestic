@@ -8,7 +8,22 @@ const fs = require('fs');
 
 const pkg = require(path.join(__dirname, '..', 'package.json'));
 let commit = 'unknown';
-try { commit = execSync('git rev-parse --short HEAD', { encoding: 'utf-8' }).trim(); } catch {}
+const injectedCommit = [
+  process.env.GIT_COMMIT,
+  process.env.GITHUB_SHA,
+  process.env.RENDER_GIT_COMMIT,
+  process.env.CF_PAGES_COMMIT_SHA,
+  process.env.VERCEL_GIT_COMMIT_SHA,
+]
+  .map((value) => (value || '').trim())
+  .filter((value) => value && value.toLowerCase() !== 'unknown')
+  .find(Boolean)
+  ?.slice(0, 7) || '';
+if (injectedCommit) {
+  commit = injectedCommit;
+} else {
+  try { commit = execSync('git rev-parse --short HEAD', { encoding: 'utf-8' }).trim(); } catch {}
+}
 
 build({
   entryPoints: [path.join(__dirname, '..', 'src', 'node-entry.ts')],

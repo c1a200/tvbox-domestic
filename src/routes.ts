@@ -1,15 +1,17 @@
 // Hono 统一路由层
 
 import { Hono } from 'hono';
-import { MemoryCachedStorage } from './storage/cached';
+import { MemoryCachedStorage, type RevalidatedConfigResponse } from './storage/cached';
+export { MemoryCachedStorage };
 import type { Storage } from './storage/interface';
-import type { AppConfig, MacCMSSourceEntry, LiveSourceEntry, NameTransformConfig, EdgeProxyConfig, SearchQualityRunMode } from './core/types';
+import type { AppConfig, MacCMSSourceEntry, LiveSourceEntry, NameTransformConfig, EdgeProxyConfig, SearchQualityRunMode, SearchQualitySnapshot } from './core/types';
 import { KV_MERGED_CONFIG, KV_MERGED_CONFIG_FULL, KV_STARTUP_SITE_POOL, KV_MANUAL_SOURCES, KV_LAST_UPDATE, KV_LAST_UPDATE_ERROR, KV_MACCMS_SOURCES, KV_LIVE_SOURCES, KV_LIVE_MERGED_DATA, KV_LIVE_MERGED_TXT, KV_LIVE_MERGED_TXT_FALLBACK, KV_LIVE_MERGED_TXT_VERSION, KV_LIVE_RUNTIME_TXT, KV_LIVE_RUNTIME_TXT_VERSION, KV_LIVE_RUNTIME_EMPTY_AT, KV_BLACKLIST, LIVE_PROXY_TTL, IMG_PROXY_TTL, KV_NAME_TRANSFORM, KV_CRON_INTERVAL, DEFAULT_CRON_INTERVAL, KV_CRON_TIME, DEFAULT_CRON_TIME, isValidCronTime, normalizeCronTime, cronTimeFromSchedule, KV_SOURCE_HEALTH, KV_SPEED_TEST_ENABLED, KV_EDGE_PROXIES, KV_SEARCH_QUOTA_REPORT, KV_PARSE_HEALTH_REPORT, KV_AGG_LOGS, KV_BG_SETTINGS, KV_DEDUP_CONFIG, KV_LIVE_DISABLED, KV_LIVE_MERGE_MODE, KV_IGNORE_AGGREGATED_LIVES, KV_SMART_BASE_URL_ENABLED, KV_SITE_PROBE_DEPTH, KV_SITE_AUTO_CLEAN, KV_SITE_HEALTH_MAP, KV_CHANNEL_MERGED_TREE, KV_CHANNEL_RUNTIME_TREE, KV_CHANNEL_CANDIDATE_URLS, KV_LIVE_TEXT_PREFIX, KV_CREDENTIAL_DISTRIBUTION, KV_SEARCH_QUALITY_CANDIDATES, KV_LIVE_MERGE_REPORT, KV_LIVE_ATTACH_AUTH, KV_LIVE_OUTPUT_FINGERPRINT, KV_CLIENT_AUTH_DISTRIBUTION, KV_SEARCH_QUOTA, KV_SEARCH_QUALITY_POOL, KV_LIVE_DISTRIBUTION, KV_CHANNEL_SPEED_MAP, KV_CHANNEL_QUALITY_SNAPSHOT } from './core/config';
 import { getRequestBaseUrl, applyBaseUrlPlaceholder, assertHostAllowed } from './core/base-url';
 import { logger } from './core/logger';
 import { loadGroupOrder, saveGroupOrder } from './core/group-order';
 import { validateMacCMS } from './core/maccms';
-import { lookupJarUrl, isMd5Key, base64ToUint8Array, rewriteJarUrls, normalizeJarRequestKey, markJarReady, parseSpiderString } from './core/jar-proxy';
+import { lookupJarUrl, isMd5Key, base64ToUint8Array, rewriteJarUrls, normalizeJarRequestKey, markJarReady, removeJarReady, parseSpiderString } from './core/jar-proxy';
+import { validateJarBytes } from './core/jar-validation';
 import { BASE_URL_PLACEHOLDER } from './core/config';
 import { lookupLiveSource, listLiveProxyEntries, listAllLiveProxyEntries, isLiveProxyEntryDistributable, recordLiveProxyValidation, removeLiveProxyEntry, updateLiveProxyManifest, parseLiveProxyManifest, KV_LIVE_PROXY_MANIFEST } from './core/live-source';
 import { loadLiveDistribution, saveLiveDistribution, toLiveDistributionPolicy } from './core/live-distribution-store';
@@ -18,7 +20,7 @@ import { computeLiveOutputFingerprint, rebuildLiveOutput } from './core/live-out
 import { adminHtml } from './core/admin';
 import { dashboardHtml } from './core/dashboard';
 import { configEditorHtml } from './core/config-editor';
-import { siteFingerprint, loadBlacklist, saveBlacklist, saveRegexRule, deleteRegexRule, updateRegexRule, validateRegexRule, testRegexAgainstSites, applyBlacklist } from './core/blacklist';
+import { siteFingerprint, loadBlacklist, saveBlacklist, saveRegexRule, deleteRegexRule, updateRegexRule, validateRegexRule, testRegexAgainstSites, applyBlacklist, type Blacklist } from './core/blacklist';
 import { loadSearchQuota, saveSearchQuota, applySiteBucketLimits, normalizeSiteBucketLimits, classifySearchSource, selectSiteDistribution, SEARCH_SOURCE_CATEGORIES, DEFAULT_STARTUP_REMOTE_TYPE3_LIMIT } from './core/search-quota';
 import {
   loadQualityCandidates,
@@ -96,8 +98,85 @@ export interface AppDeps {
 const ALIST_PROXY_MAX_BYTES = 2 * 1024 * 1024;
 const ALIST_PROXY_TIMEOUT_MS = 8000;
 const ALIST_PROXY_MAX_REDIRECTS = 5;
+const JAR_FAILURE_BACKOFF_MS = 60_000;
+const JAR_FAILURE_MAP_MAX_ENTRIES = 256;
+const jarFailureRetryAt = new Map<string, number>();
+
+function jarFailureScope(config: AppConfig): string {
+  return config.workerBaseUrl ? 'cf' : 'node';
+}
+
+function jarFailureRetrySeconds(scope: string, key: string, now = Date.now()): number {
+  const cacheKey = `${scope}:${key}`;
+  const retryAt = jarFailureRetryAt.get(cacheKey);
+  if (!retryAt) return 0;
+  const remainingMs = retryAt - now;
+  if (remainingMs > 0) return Math.max(1, Math.ceil(remainingMs / 1000));
+  jarFailureRetryAt.delete(cacheKey);
+  return 0;
+}
+
+function noteJarFailure(scope: string, key: string, now = Date.now()): number {
+  if (jarFailureRetryAt.size >= JAR_FAILURE_MAP_MAX_ENTRIES) {
+    for (const [cacheKey, retryAt] of jarFailureRetryAt) {
+      if (retryAt <= now) jarFailureRetryAt.delete(cacheKey);
+    }
+    while (jarFailureRetryAt.size >= JAR_FAILURE_MAP_MAX_ENTRIES) {
+      const oldest = jarFailureRetryAt.keys().next().value;
+      if (oldest === undefined) break;
+      jarFailureRetryAt.delete(oldest);
+    }
+  }
+  jarFailureRetryAt.set(`${scope}:${key}`, now + JAR_FAILURE_BACKOFF_MS);
+  return Math.ceil(JAR_FAILURE_BACKOFF_MS / 1000);
+}
+
+function clearJarFailure(scope: string, key: string): void {
+  jarFailureRetryAt.delete(`${scope}:${key}`);
+}
+
+function jarFailureResponse(c: any, retryAfterSeconds: number): Response {
+  return c.json(
+    { error: 'JAR temporarily unavailable' },
+    502,
+    {
+      'Cache-Control': 'no-store',
+      'Retry-After': String(retryAfterSeconds),
+    },
+  );
+}
+
+function finalizeDeliveredConfig(parsed: TVBoxConfig): TVBoxConfig {
+  if (Array.isArray(parsed.sites)) {
+    parsed.sites = parsed.sites.map((site) => {
+      if (
+        (site.type === 0 || site.type === 1)
+        && typeof site.api === 'string'
+        && /^https?:\/\/[^?#]+\?$/i.test(site.api)
+      ) {
+        return { ...site, api: site.api.slice(0, -1) };
+      }
+      return site;
+    });
+  }
+  const hasInheritedGlobalSpider = Array.isArray(parsed.sites)
+    && parsed.sites.some((site) => site.type === 3 && !site.jar?.trim());
+  if (!hasInheritedGlobalSpider) {
+    delete parsed.spider;
+  }
+  return parsed;
+}
 
 type PinnedScopes = SourcePinScopes;
+export type ConfigResponseKind = 'startup' | 'full';
+
+export function configResponseCacheKey(
+  kind: ConfigResponseKind,
+  rootBaseUrl: string,
+  authPrefix: string,
+): string {
+  return `${kind}|${rootBaseUrl}|${authPrefix}`;
+}
 
 function isPrivateOrLocalHostname(hostname: string): boolean {
   const host = hostname.trim().toLowerCase().replace(/^\[|\]$/g, '');
@@ -300,9 +379,8 @@ export function createApp(deps: AppDeps): Hono {
     : new MemoryCachedStorage(rawStorage);
 
   const origTriggerRefresh = deps.triggerRefresh;
-  deps.triggerRefresh = async () => {
+  const triggerRefresh = async () => {
     const result = await origTriggerRefresh();
-    storage.clear();
     return result ?? {
       started: true,
       running: false,
@@ -369,7 +447,6 @@ export function createApp(deps: AppDeps): Hono {
     // 旧运行输出与负缓存必须先失效，避免新策略/新清单被旧快速路径遮蔽。
     await storage.put(KV_LIVE_RUNTIME_EMPTY_AT, '');
     await storage.put(KV_LIVE_OUTPUT_FINGERPRINT, '');
-    storage.clear();
   }
 
   /**
@@ -405,6 +482,24 @@ export function createApp(deps: AppDeps): Hono {
     status: number;
     message: string;
     code: string;
+  }
+
+  type LiveOutputMode = 'separated' | 'merged';
+
+  interface ConfigRequestState {
+    mergedConfigRaw: string | null;
+    mergedConfigFullRaw: string | null;
+    mergedConfig: TVBoxConfig | null;
+    mergedConfigFull: TVBoxConfig | null;
+    quota: SearchQuotaConfig;
+    fullCandidateSites: TVBoxSite[];
+    trustedKeys: Set<string>;
+    blacklist: Blacklist;
+    qualityPool: SearchQualitySnapshot | null;
+    qualityCandidates: TVBoxSite[];
+    liveDistribution: LiveDistributionConfig;
+    liveMode: LiveOutputMode;
+    liveAttachOverrides: Record<string, boolean>;
   }
 
   const AUTH_PATH_RE = /^\/auth\/([^/]+)(\/.*)?$/;
@@ -444,18 +539,22 @@ export function createApp(deps: AppDeps): Hono {
 
   function applyAuthPrefixToConfigNode(node: any, context: ClientAuthContext, key = ''): any {
     if (typeof node === 'string') {
+      const value = applyBaseUrlPlaceholder(node, context.rootBaseUrl);
       const normalizedKey = key.toLowerCase();
-      if ((normalizedKey === 'ext' || normalizedKey === 'extend') && node.trim().startsWith('{')) {
+      if (context.authPrefix
+        && (normalizedKey === 'ext' || normalizedKey === 'extend')
+        && value.trim().startsWith('{')) {
         try {
-          const parsed = JSON.parse(node);
+          const parsed = JSON.parse(value);
           if (parsed && typeof parsed === 'object') {
             return JSON.stringify(applyAuthPrefixToConfigNode(parsed, context, normalizedKey));
           }
         } catch { /* Keep non-JSON ext untouched. */ }
       }
+      if (!context.authPrefix) return value;
       const resourceKey = /^(?:api|url|jar|spider|lives?|parses?|urls?)$/.test(normalizedKey);
-      if (!resourceKey) return node;
-      return applyAuthPrefixToProxyUrl(node, context);
+      if (!resourceKey) return value;
+      return applyAuthPrefixToProxyUrl(value, context);
     }
     if (Array.isArray(node)) return node.map((item) => applyAuthPrefixToConfigNode(item, context, key));
     if (!node || typeof node !== 'object') return node;
@@ -479,6 +578,74 @@ export function createApp(deps: AppDeps): Hono {
         .replace(/(["'])(\/(?:jar\/|lives?(?:\/|\b)|live\.json|api\/)[^"']*)\1/g,
           (_m, quote: string, path: string) => `${quote}${prefix}${path}${quote}`);
     }
+  }
+
+  function parseConfigObject(raw: string | null): TVBoxConfig | null {
+    if (!raw) return null;
+    try {
+      const parsed = JSON.parse(raw);
+      return parsed && typeof parsed === 'object' ? parsed as TVBoxConfig : null;
+    } catch {
+      return null;
+    }
+  }
+
+  function configSites(config: TVBoxConfig | null): TVBoxSite[] {
+    return config && Array.isArray(config.sites) ? config.sites : [];
+  }
+
+  function configSiteKeys(config: TVBoxConfig | null): Set<string> {
+    const keys = new Set<string>();
+    for (const site of configSites(config)) {
+      if (site && typeof site.key === 'string') keys.add(site.key);
+    }
+    return keys;
+  }
+
+  async function loadConfigRequestState(
+    includeQualityCandidates: boolean,
+    preloadedLiveMode?: LiveOutputMode,
+  ): Promise<ConfigRequestState> {
+    const [
+      mergedConfigRaw,
+      mergedConfigFullRaw,
+      quota,
+      blacklist,
+      qualityPool,
+      qualityCandidates,
+      liveDistribution,
+      liveMode,
+      liveAttachOverrides,
+    ] = await Promise.all([
+      storage.get(KV_MERGED_CONFIG),
+      storage.get(KV_MERGED_CONFIG_FULL),
+      loadSearchQuota(storage),
+      loadBlacklist(storage),
+      loadQualityPool(storage).catch(() => null),
+      includeQualityCandidates
+        ? loadQualityCandidates(storage).catch(() => [] as TVBoxSite[])
+        : Promise.resolve([] as TVBoxSite[]),
+      loadLiveDistribution(storage),
+      preloadedLiveMode ? Promise.resolve(preloadedLiveMode) : loadLiveOutputMode(),
+      loadLiveAttachOverrides(),
+    ]);
+    const mergedConfig = parseConfigObject(mergedConfigRaw);
+    const mergedConfigFull = parseConfigObject(mergedConfigFullRaw);
+    return {
+      mergedConfigRaw,
+      mergedConfigFullRaw,
+      mergedConfig,
+      mergedConfigFull,
+      quota,
+      fullCandidateSites: configSites(mergedConfigFull),
+      trustedKeys: configSiteKeys(mergedConfig),
+      blacklist,
+      qualityPool,
+      qualityCandidates,
+      liveDistribution,
+      liveMode,
+      liveAttachOverrides,
+    };
   }
 
   async function resolveClientAuthContext(
@@ -562,22 +729,6 @@ export function createApp(deps: AppDeps): Hono {
     }
   }
 
-  async function loadStoredFinalSiteKeys(): Promise<Set<string>> {
-    const keys = new Set<string>();
-    try {
-      const raw = await storage.get(KV_MERGED_CONFIG);
-      if (!raw) return keys;
-      const parsed = JSON.parse(raw) as TVBoxConfig;
-      for (const site of parsed.sites || []) {
-        if (site && typeof site.key === 'string') keys.add(site.key);
-      }
-    } catch {
-      // A missing/corrupt final config means we cannot trust anything; the
-      // caller then re-checks every restored candidate against the blacklist.
-    }
-    return keys;
-  }
-
   function mergeSiteObjects(primary: TVBoxSite[], fallback: TVBoxSite[]): TVBoxSite[] {
     const merged = new Map<string, TVBoxSite>();
     // Full snapshot first; the current/final config is newer and must win.
@@ -590,26 +741,13 @@ export function createApp(deps: AppDeps): Hono {
     return [...merged.values()];
   }
 
-  async function applySourceDistribution(raw: string, context: ClientAuthContext): Promise<string> {
-    if (!raw) return raw;
-    let parsed: TVBoxConfig;
-    try {
-      parsed = JSON.parse(raw) as TVBoxConfig;
-    } catch {
-      return raw;
-    }
-    if (!Array.isArray(parsed.sites)) return raw;
-
-    // 根链接与鉴权码使用同一套质量池和分发规则。
-    // “全部”表示质量池中所有符合条件的去重源，不是隐式只取少量后备源。
-    // 这些 KV 彼此独立，合并为一次并行读取，避免 CF 上串行等待多次 KV 往返。
-    const [quota, fullCandidateSites, trustedKeys, sourceBlacklist, qualityPool] = await Promise.all([
-      loadSearchQuota(storage),
-      loadFullCandidateSites(),
-      loadStoredFinalSiteKeys(),
-      loadBlacklist(storage),
-      loadQualityPool(storage).catch(() => null),
-    ]);
+  async function applySourceDistribution(
+    parsed: TVBoxConfig,
+    context: ClientAuthContext,
+    state: ConfigRequestState,
+  ): Promise<TVBoxConfig> {
+    if (!Array.isArray(parsed.sites)) return parsed;
+    const { quota, fullCandidateSites, trustedKeys, blacklist: sourceBlacklist, qualityPool } = state;
     const blockedKeys = new Set(quota.blockedKeys || []);
     const effectivePins = mergeSourcePins(quota, context.authCode || {});
     // 根链接置顶对所有鉴权码生效，鉴权码自己的置顶继续追加；
@@ -777,24 +915,16 @@ export function createApp(deps: AppDeps): Hono {
       seenSiteKeys.add(site.key);
       return true;
     });
-    // TVBox 的 type=3 + csp_* 通常依赖全局 spider。当前项目无法安全地从整包
-    // JAR 中剥离未选类，因此 JAR 配额只精确控制 type=3 站点列表：
-    // 仍有 type=3 时保留原全局 spider 以兼容客户端；全部移除时才删除它，
-    // 避免客户端下载和初始化未使用的整包插件。
-    if (!parsed.sites.some((site) => site.type === 3)) {
-      delete parsed.spider;
-    }
-    return JSON.stringify(parsed);
+    return finalizeDeliveredConfig(parsed);
   }
 
-  function applyClientPresentationToConfigBody(raw: string, context: ClientAuthContext): string {
+  function applyClientPresentationToConfig(parsed: TVBoxConfig, context: ClientAuthContext): string {
+    return JSON.stringify(applyAuthPrefixToConfigNode(parsed, context));
+  }
+
+  function applyClientPresentationToRawBody(raw: string, context: ClientAuthContext): string {
     const withBaseUrl = applyBaseUrlPlaceholder(raw, context.rootBaseUrl);
     return applyAuthPrefixToProxyUrls(withBaseUrl, context);
-  }
-
-  async function applyClientContextToConfigBody(raw: string, context: ClientAuthContext): Promise<string> {
-    const distributed = await applySourceDistribution(raw, context);
-    return applyClientPresentationToConfigBody(distributed, context);
   }
   // ─── 本地字体（仅 Node 侧）──────────────────────────────
   if (!config.workerBaseUrl) {
@@ -828,8 +958,6 @@ export function createApp(deps: AppDeps): Hono {
     }
     return fallback;
   }
-
-  type LiveOutputMode = 'separated' | 'merged';
 
   /**
    * 直播输出模式是严格二选一的唯一事实来源：
@@ -894,12 +1022,13 @@ export function createApp(deps: AppDeps): Hono {
   async function shouldAttachLives(
     distribution: LiveDistributionConfig,
     authCode?: ClientAuthCode,
+    preloadedOverrides?: Record<string, boolean>,
   ): Promise<boolean> {
     if (!authCode) return distribution.attachToRoot;
     // 鉴权码自身的显式选择优先于历史兼容覆盖值；旧覆盖值只用于迁移前
     // 已经保存过、但尚未写入 attachLives 的鉴权码。
     if (authCode.attachLives !== undefined) return authCode.attachLives;
-    const overrides = await loadLiveAttachOverrides();
+    const overrides = preloadedOverrides ?? await loadLiveAttachOverrides();
     if (Object.prototype.hasOwnProperty.call(overrides, authCode.code)) {
       return overrides[authCode.code];
     }
@@ -999,60 +1128,48 @@ export function createApp(deps: AppDeps): Hono {
    * 2) separated/merged 互斥，绝不返回另一种模式的入口。
    */
   async function applyLiveOutputMode(
-    cached: string,
-    options: { attachLives: boolean },
-  ): Promise<string> {
-    let parsed: TVBoxConfig;
-    try {
-      parsed = JSON.parse(cached) as TVBoxConfig;
-    } catch {
-      return cached;
-    }
+    parsed: TVBoxConfig,
+    options: {
+      attachLives: boolean;
+      distribution?: LiveDistributionConfig;
+      mode?: LiveOutputMode;
+    },
+  ): Promise<TVBoxConfig> {
     if (!options.attachLives) {
       replaceMainConfigLives(parsed, []);
-      return JSON.stringify(parsed);
+      return parsed;
     }
     const [distribution, mode] = await Promise.all([
-      loadLiveDistribution(storage),
-      loadLiveOutputMode(),
+      options.distribution ? Promise.resolve(options.distribution) : loadLiveDistribution(storage),
+      options.mode ? Promise.resolve(options.mode) : loadLiveOutputMode(),
     ]);
     replaceMainConfigLives(parsed, await resolveModeAwareLives(parsed, { distribution, mode }));
-    return JSON.stringify(parsed);
+    return parsed;
   }
   /**
    * 客户端启动配置裁剪。完整聚合结果始终保存在 KV_MERGED_CONFIG，
    * 输入必须已经过 applySourceDistribution，避免全量快照在裁剪后重新补回。
    *
    * 轻量模式：
-   * - 非 type3 的快速搜索源仍按 maxStartupQuickSearch 分配 quickSearch 标记；
+   * - 非远程 type3 的可搜索源只保留质量顺序前 maxStartupQuickSearch 个，
+   *   其余从根配置移除；原始 quickSearch=0 的普通可搜索源也不下发；
    * - 置顶源始终保留；
-   * - 依赖远程 JAR/扩展的 type3 源使用独立的小额启动预算（默认 3），
+   * - 依赖远程 JAR/扩展的 type3 源默认不下发，置顶源除外，
    *   预算内优先保留 jarProbeResult=ok 的源；
    * - 不依赖远程扩展的本地功能性 type3 源保留；
    * - 不可搜索且依赖远程扩展的 type3 源移除；
    * - 完整源集合仍通过 /config-full.json 提供。
    */
-  async function buildStartupConfig(cached: string, authCode?: ClientAuthCode): Promise<string> {
-    let quota: SearchQuotaConfig;
-    try {
-      quota = await loadSearchQuota(storage);
-    } catch {
-      return cached;
-    }
-
-    let parsed: TVBoxConfig;
-    try {
-      parsed = JSON.parse(cached) as TVBoxConfig;
-    } catch {
-      return cached;
-    }
-
+  async function buildStartupConfig(
+    parsed: TVBoxConfig,
+    authCode: ClientAuthCode | undefined,
+    state: ConfigRequestState,
+  ): Promise<TVBoxConfig> {
+    const quota = state.quota;
     const currentSites = Array.isArray(parsed.sites) ? parsed.sites : [];
-    const [candidateSites, fullCandidateSites, qualityPool] = await Promise.all([
-      loadQualityCandidates(storage).catch(() => []),
-      loadFullCandidateSites(),
-      loadQualityPool(storage).catch(() => null),
-    ]);
+    const candidateSites = state.qualityCandidates;
+    const fullCandidateSites = state.fullCandidateSites;
+    const qualityPool = state.qualityPool;
     // Restore the original quickSearch marker from the quality snapshots;
     // maxQuickSearch may have zeroed it in the current merged config. Only
     // sites that already survived distribution are restored here.
@@ -1096,32 +1213,62 @@ export function createApp(deps: AppDeps): Hono {
         || (!jar && globalSpiderRemote);
     };
 
-    let keptQuick = 0;
-    let startupSites = sitesWithOriginalQuickSearch.map((site) => {
-      if (site.searchable !== 1 || site.quickSearch === 0) return site;
-      // 轻量模式下远程 type3 走独立预算，不挤占普通源的 quick 名额。
-      if (leanStartup && site.type === 3 && isRemoteType3Plugin(site)) return site;
-      if (startupQuickLimit > 0 && keptQuick >= startupQuickLimit) {
-        return { ...site, quickSearch: 0 };
-      }
-      keptQuick++;
-      return site;
-    });
-
-    if (leanStartup) {
+    let startupSites = sitesWithOriginalQuickSearch;
+    if (!leanStartup) {
+      let keptQuick = 0;
+      startupSites = sitesWithOriginalQuickSearch.map((site) => {
+        if (site.searchable !== 1 || site.quickSearch === 0) return site;
+        if (startupQuickLimit > 0 && keptQuick >= startupQuickLimit) {
+          return { ...site, quickSearch: 0 };
+        }
+        keptQuick++;
+        return site;
+      });
+    } else {
       const jarProbeOkKeys = new Set<string>();
-      for (const entry of qualityPool?.entries || []) {
+      const startupQualityOrder = new Map<string, number>();
+      for (const [index, entry] of (qualityPool?.entries || []).entries()) {
         if (entry.jarProbeResult === 'ok') jarProbeOkKeys.add(entry.key);
+        if (!startupQualityOrder.has(entry.key)) startupQualityOrder.set(entry.key, index);
       }
+      // Category selection may have regrouped sites by source type. Restore the
+      // global quality-pool order before spending the startup budget.
+      const byStartupQuality = (sites: TVBoxSite[]): TVBoxSite[] => {
+        if (startupQualityOrder.size === 0) return sites;
+        return sites.slice().sort((a, b) => {
+          const aOrder = startupQualityOrder.get(a.key);
+          const bOrder = startupQualityOrder.get(b.key);
+          if (aOrder === undefined && bOrder === undefined) return 0;
+          if (aOrder === undefined) return 1;
+          if (bOrder === undefined) return -1;
+          return aOrder - bOrder;
+        });
+      };
+      const ordinaryQuickCandidates = byStartupQuality(
+        sitesWithOriginalQuickSearch.filter((site) => (
+          site.searchable === 1
+          && site.quickSearch !== 0
+          && !pinnedKeys.has(site.key)
+          && !(site.type === 3 && isRemoteType3Plugin(site))
+        )),
+      );
+      const allowedOrdinaryQuickKeys = new Set(
+        (startupQuickLimit > 0
+          ? ordinaryQuickCandidates.slice(0, startupQuickLimit)
+          : ordinaryQuickCandidates
+        ).map((site) => site.key),
+      );
       // 可搜索、原本参与快速搜索且依赖远程扩展的 type3 源，按“预检通过优先，
       // 其余保持质量池顺序”竞争独立启动预算；置顶源不占预算且始终保留。
-      const remoteType3Candidates = sitesWithOriginalQuickSearch.filter((site) => (
-        site.type === 3
-        && site.searchable === 1
-        && site.quickSearch !== 0
-        && isRemoteType3Plugin(site)
-        && !pinnedKeys.has(site.key)
-      ));
+      const remoteType3Candidates = byStartupQuality(
+        sitesWithOriginalQuickSearch.filter((site) => (
+          site.type === 3
+          && site.searchable === 1
+          && site.quickSearch !== 0
+          && isRemoteType3Plugin(site)
+          && !pinnedKeys.has(site.key)
+        )),
+      );
       const rankedRemoteType3 = [
         ...remoteType3Candidates.filter((site) => jarProbeOkKeys.has(site.key)),
         ...remoteType3Candidates.filter((site) => !jarProbeOkKeys.has(site.key)),
@@ -1131,28 +1278,31 @@ export function createApp(deps: AppDeps): Hono {
           .slice(0, Math.max(0, DEFAULT_STARTUP_REMOTE_TYPE3_LIMIT))
           .map((site) => site.key),
       );
-      startupSites = startupSites.filter((site) => {
-        if (site.type !== 3) return true;
+      startupSites = sitesWithOriginalQuickSearch.filter((site) => {
         if (pinnedKeys.has(site.key)) return true;
-        if (site.searchable !== 1) return !isRemoteType3Plugin(site);
-        if (!isRemoteType3Plugin(site)) return true;
-        if (site.quickSearch === 0) return false;
-        return allowedRemoteType3Keys.has(site.key);
+        if (site.type === 3 && isRemoteType3Plugin(site)) {
+          if (site.searchable !== 1 || site.quickSearch === 0) return false;
+          return allowedRemoteType3Keys.has(site.key);
+        }
+        if (site.searchable === 1) {
+          if (site.quickSearch === 0) return false;
+          return allowedOrdinaryQuickKeys.has(site.key);
+        }
+        return true;
       });
     }
 
     parsed.sites = startupSites;
     console.log('[startup] mode=' + (leanStartup ? 'lean' : 'full')
       + ' sites-kept=' + parsed.sites.length
+      + ' quick-kept=' + parsed.sites.filter((site) => site.searchable === 1 && site.quickSearch !== 0).length
       + ' type3-kept=' + parsed.sites.filter((site) => site.type === 3).length);
 
     // 主配置是否附带直播由直播管理页统一控制；不再隐式截断为固定条数。
     // 关闭附带后，/live、/lives 与 /live.json 仍作为独立受鉴权链接可用。
-    const [liveDistribution, liveMode] = await Promise.all([
-      loadLiveDistribution(storage),
-      loadLiveOutputMode(),
-    ]);
-    if (!(await shouldAttachLives(liveDistribution, authCode))) {
+    const liveDistribution = state.liveDistribution;
+    const liveMode = state.liveMode;
+    if (!(await shouldAttachLives(liveDistribution, authCode, state.liveAttachOverrides))) {
       replaceMainConfigLives(parsed, []);
     } else {
       replaceMainConfigLives(parsed, await resolveModeAwareLives(parsed, { distribution: liveDistribution, mode: liveMode }));
@@ -1162,30 +1312,22 @@ export function createApp(deps: AppDeps): Hono {
     const maxParses = quota.maxParses ?? 0;
     parsed.parses = maxParses > 0 ? parses.slice(0, maxParses) : parses;
 
-    // 只有最终仍存在 type=3 源时才保留全局 spider；没有任何 JAR/扩展站点时，
-    // 必须移除，避免客户端下载与初始化未使用的整包插件。
-    if (!parsed.sites.some((site) => site.type === 3)) {
-      delete parsed.spider;
-    }
-    return JSON.stringify(parsed);
+    return finalizeDeliveredConfig(parsed);
   }
   // 完整配置保留非搜索扩展等功能性内容，但搜索源仍必须经过统一质量
   // 分发边界；applySourceDistribution 会排除不在质量池中的 searchable
   // 源，untestable 默认保留、只有鉴权/根策略显式设为 0 时才排除。
-  async function filterExcludedQualitySites(cached: string): Promise<string> {
-    const [quotaResult, qualityPoolResult] = await Promise.allSettled([
-      loadSearchQuota(storage),
-      loadQualityPool(storage),
-    ]);
-    if (quotaResult.status !== 'fulfilled') return cached;
-    const quota: SearchQuotaConfig = quotaResult.value;
-
+  function filterExcludedQualitySites(
+    parsed: TVBoxConfig,
+    state: ConfigRequestState,
+  ): TVBoxConfig {
+    const quota = state.quota;
     const blocked = new Set<string>(
       (quota.blockedKeys || []).filter((key): key is string => typeof key === 'string')
     );
     const qualityExcluded = new Set<string>();
-    if (qualityPoolResult.status === 'fulfilled') {
-      const pool = qualityPoolResult.value;
+    const pool = state.qualityPool;
+    if (pool) {
       const health = getQualityPoolHealth(pool);
       // An expired snapshot is no longer authoritative. Do not apply its
       // exclusions before the complete provisional distribution has a chance
@@ -1196,15 +1338,8 @@ export function createApp(deps: AppDeps): Hono {
     }
     // 显式屏蔽仍然生效，质量池缺失不应导致屏蔽失效。
 
-    if (blocked.size === 0 && qualityExcluded.size === 0) return cached;
-
-    let parsed: TVBoxConfig;
-    try {
-      parsed = JSON.parse(cached) as TVBoxConfig;
-    } catch {
-      return cached;
-    }
-    if (!Array.isArray(parsed.sites)) return cached;
+    if (blocked.size === 0 && qualityExcluded.size === 0) return parsed;
+    if (!Array.isArray(parsed.sites)) return parsed;
     parsed.sites = parsed.sites.filter((site) => {
       if (blocked.has(site.key)) return false;
       // A non-searchable JAR/plugin is a functional extension, not a search
@@ -1212,21 +1347,141 @@ export function createApp(deps: AppDeps): Hono {
       // entry is untestable or stale; searchable entries are still removed.
       return site.searchable !== 1 || !qualityExcluded.has(site.key);
     });
-    return JSON.stringify(parsed);
+    return parsed;
   }
 
-  function configBody(body: string, headers: Record<string, string>): Response {
-    // 不手工压缩：Cloudflare 边缘可能在客户端未请求 gzip 时剥离
-    // Content-Encoding，却保留压缩字节，导致 TVBox/影视仓 JSON 解析失败。
-    // 始终保持原始 JSON，由平台按 Accept-Encoding 正常协商压缩。
-    return new Response(body, {
-      status: 200,
-      headers: { ...headers, Vary: 'Accept-Encoding' },
+  const CONFIG_RESPONSE_CACHE_CONTROL = 'public, max-age=30, stale-while-revalidate=60';
+
+  async function configEtag(body: string): Promise<string> {
+    const hash = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(body));
+    const hex = Array.from(new Uint8Array(hash).subarray(0, 16))
+      .map((byte) => byte.toString(16).padStart(2, '0'))
+      .join('');
+    return `"${hex}"`;
+  }
+
+  function ifNoneMatchMatches(header: string | undefined, etag: string): boolean {
+    if (!header) return false;
+    return header.split(',').some((raw) => {
+      const token = raw.trim();
+      if (token === '*') return true;
+      return (token.startsWith('W/') ? token.slice(2) : token) === etag;
     });
   }
 
+  async function configBody(
+    body: string,
+    headers: Record<string, string>,
+    ifNoneMatch?: string,
+    cachedEtag?: string,
+  ): Promise<Response> {
+    // 不手工压缩：Cloudflare 边缘可能在客户端未请求 gzip 时剥离
+    // Content-Encoding，却保留压缩字节，导致 TVBox/影视仓 JSON 解析失败。
+    // 始终保持原始 JSON，由平台按 Accept-Encoding 正常协商压缩。
+    const etag = cachedEtag ?? await configEtag(body);
+    const responseHeaders: Record<string, string> = {
+      ...headers,
+      ETag: etag,
+      Vary: 'Accept-Encoding',
+    };
+    if (ifNoneMatchMatches(ifNoneMatch, etag)) {
+      return new Response(null, { status: 304, headers: responseHeaders });
+    }
+    responseHeaders['Content-Length'] = String(new TextEncoder().encode(body).byteLength);
+    return new Response(body, {
+      status: 200,
+      headers: responseHeaders,
+    });
+  }
+
+  function scheduleBackgroundTask(c: any, task: Promise<unknown>): void {
+    let hasContext = false;
+    try {
+      if (c.executionCtx) hasContext = true;
+    } catch {
+      // Hono throws when executionCtx is accessed outside the Worker runtime.
+    }
+    if (hasContext) c.executionCtx.waitUntil(task);
+    else void task;
+  }
+
+  async function buildStartupConfigPayload(
+    ctx: ClientAuthContext,
+  ): Promise<RevalidatedConfigResponse | null> {
+    const liveMode = await loadLiveOutputMode();
+    await prefetchRootConfigStorage(liveMode, true);
+    const state = await loadConfigRequestState(true, liveMode);
+    if (!state.mergedConfigRaw) return null;
+
+    let body: string;
+    if (!state.mergedConfig) {
+      body = applyClientPresentationToRawBody(state.mergedConfigRaw, ctx);
+    } else {
+      const distributed = await applySourceDistribution(state.mergedConfig, ctx, state);
+      const startup = await buildStartupConfig(distributed, ctx.authCode, state);
+      body = applyClientPresentationToConfig(startup, ctx);
+    }
+    return { body, etag: await configEtag(body) };
+  }
+
+  function fullConfigStageError(stage: string, error: unknown): Error {
+    const message = error instanceof Error ? error.message : String(error);
+    const wrapped = new Error(message) as Error & { configStage?: string };
+    wrapped.configStage = stage;
+    return wrapped;
+  }
+
+  function fullConfigErrorStage(error: unknown, fallback: string): string {
+    const stage = error && typeof error === 'object'
+      ? (error as { configStage?: unknown }).configStage
+      : undefined;
+    return typeof stage === 'string' && stage ? stage : fallback;
+  }
+
+  async function buildFullConfigPayload(
+    ctx: ClientAuthContext,
+  ): Promise<RevalidatedConfigResponse | null> {
+    let stage = 'prefetch-full-config';
+    try {
+      const liveMode = await loadLiveOutputMode();
+      await prefetchRootConfigStorage(liveMode, false);
+
+      stage = 'load-full-config';
+      const state = await loadConfigRequestState(false, liveMode);
+      // 客户端入口必须读取黑名单过滤后的最终配置。KV_MERGED_CONFIG_FULL
+      // 供管理端显示屏蔽源，包含不在最终来源边界内的站点，不能优先返回。
+      const raw = state.mergedConfigRaw || state.mergedConfigFullRaw;
+      if (!raw) return null;
+      const parsed = state.mergedConfigRaw ? state.mergedConfig : state.mergedConfigFull;
+      let body: string;
+      if (!parsed) {
+        body = applyClientPresentationToRawBody(raw, ctx);
+      } else {
+        stage = 'quality-filter';
+        let next = filterExcludedQualitySites(parsed, state);
+        stage = 'live-output-mode';
+        next = await applyLiveOutputMode(next, {
+          attachLives: await shouldAttachLives(
+            state.liveDistribution,
+            ctx.authCode,
+            state.liveAttachOverrides,
+          ),
+          distribution: state.liveDistribution,
+          mode: state.liveMode,
+        });
+        stage = 'source-distribution';
+        next = await applySourceDistribution(next, ctx, state);
+        stage = 'serialize-response';
+        body = applyClientPresentationToConfig(next, ctx);
+      }
+      return { body, etag: await configEtag(body) };
+    } catch (error: unknown) {
+      throw fullConfigStageError(stage, error);
+    }
+  }
+
   // ─── 主配置 ────────────────────────────────────────────
-  const handleRootConfig = async (c: any) => {
+  async function respondStartupConfig(c: any, filename?: string): Promise<Response> {
     await prefetchClientContextStorage();
     const baseUrl = await resolveBaseUrl(c);
     if (baseUrl instanceof Response) return baseUrl;
@@ -1238,26 +1493,50 @@ export function createApp(deps: AppDeps): Hono {
     }
     const ctx = resolved.context!;
 
-    await prefetchRootConfigStorage(await loadLiveOutputMode());
-    let cached = await storage.get(KV_MERGED_CONFIG);
+    const headers: Record<string, string> = {
+      'Content-Type': 'application/json; charset=utf-8',
+      'Cache-Control': CONFIG_RESPONSE_CACHE_CONTROL,
+      'Access-Control-Allow-Origin': '*',
+    };
+    if (filename) headers['Content-Disposition'] = `attachment; filename="${filename}"`;
 
-    if (!cached) {
+    const cacheKey = configResponseCacheKey('startup', ctx.rootBaseUrl, ctx.authPrefix);
+    const cachedResponse = storage.getCachedResponse(cacheKey);
+    if (cachedResponse !== null) {
+      if (cachedResponse.stale) {
+        const refreshTask = storage.revalidateCachedResponse(
+          cacheKey,
+          () => buildStartupConfigPayload(ctx),
+          (error) => logger.warnFields('routes', 'startup-config-background-refresh-failed', {
+            message: error instanceof Error ? error.message : String(error),
+          }),
+        );
+        scheduleBackgroundTask(c, refreshTask);
+      }
+      return configBody(
+        cachedResponse.body,
+        headers,
+        c.req.header('If-None-Match'),
+        cachedResponse.etag,
+      );
+    }
+
+    const payload = await buildStartupConfigPayload(ctx);
+    if (!payload) {
       return c.json(
-        { error: 'No config available yet. Add sources in /admin and trigger a refresh.' },
+        {
+          error: filename
+            ? 'No config available yet.'
+            : 'No config available yet. Add sources in /admin and trigger a refresh.',
+        },
         503,
       );
     }
 
-    cached = await applySourceDistribution(cached, ctx);
-    cached = await buildStartupConfig(cached, ctx.authCode);
-    cached = applyClientPresentationToConfigBody(cached, ctx);
-
-    return configBody(cached, {
-      'Content-Type': 'application/json; charset=utf-8',
-      'Cache-Control': 'no-store, no-cache, must-revalidate',
-      'Access-Control-Allow-Origin': '*',
-    });
-  };
+    storage.putCachedResponse(cacheKey, payload.body, payload.etag);
+    return configBody(payload.body, headers, c.req.header('If-None-Match'), payload.etag);
+  }
+  const handleRootConfig = (c: any) => respondStartupConfig(c);
   app.get('/', handleRootConfig);
   app.get('/auth/:code', handleRootConfig);
   app.get('/auth/:code/', handleRootConfig);
@@ -1330,9 +1609,9 @@ export function createApp(deps: AppDeps): Hono {
       }
     }
 
-    // CF 请求线程不执行全量直播重建。旧缓存已失效时先快速返回空文本，
-    // 由 waitUntil 后台刷新，避免一次冷请求直接耗尽 Worker 资源并返回 503/1102。
-    if (config.workerBaseUrl && deps.triggerLiveRebuild) {
+    // 支持的运行时不阻塞客户端下载：旧缓存已失效时先返回空文本，再由
+    // waitUntil 或 Node 后台任务去重重建，避免冷请求等待全量直播源。
+    if (deps.triggerLiveRebuild) {
       const rebuildTask = Promise.resolve()
         .then(() => deps.triggerLiveRebuild!('live-request-recovery'))
         .catch((error: unknown) => {
@@ -1388,33 +1667,7 @@ export function createApp(deps: AppDeps): Hono {
   app.get('/auth/:code/live-config', handleLive);
 
   // ─── .json 下载别名 ────────────────────────────────────
-  const handleIndexConfig = async (c: any) => {
-    await prefetchClientContextStorage();
-    const baseUrl = await resolveBaseUrl(c);
-    if (baseUrl instanceof Response) return baseUrl;
-
-    // Authenticate before any KV read, repair, or startup build work.
-    const resolved = await resolveClientAuthContext(c, baseUrl);
-    if (resolved.failure) {
-      return c.json({ error: resolved.failure.message, code: resolved.failure.code }, resolved.failure.status as any);
-    }
-    const ctx = resolved.context!;
-
-    await prefetchRootConfigStorage(await loadLiveOutputMode());
-    let cached = await storage.get(KV_MERGED_CONFIG);
-    if (!cached) {
-      return c.json({ error: 'No config available yet.' }, 503);
-    }
-    cached = await applySourceDistribution(cached, ctx);
-    cached = await buildStartupConfig(cached, ctx.authCode);
-    cached = applyClientPresentationToConfigBody(cached, ctx);
-    return configBody(cached, {
-      'Content-Type': 'application/json; charset=utf-8',
-      'Cache-Control': 'no-store, no-cache, must-revalidate',
-      'Access-Control-Allow-Origin': '*',
-      'Content-Disposition': 'attachment; filename="tvbox-config.json"',
-    });
-  };
+  const handleIndexConfig = (c: any) => respondStartupConfig(c, 'tvbox-config.json');
   app.get('/index.json', handleIndexConfig);
   app.get('/auth/:code/index.json', handleIndexConfig);
 
@@ -1435,36 +1688,47 @@ export function createApp(deps: AppDeps): Hono {
       }
       const ctx = resolved.context!;
 
-      stage = 'prefetch-full-config';
-      await prefetchRootConfigStorage(await loadLiveOutputMode(), false);
-
-      stage = 'read-full-config';
-      // 客户端入口必须读取黑名单过滤后的最终配置。KV_MERGED_CONFIG_FULL
-      // 供管理端显示屏蔽源，包含不在最终来源边界内的站点，不能优先返回。
-      let cached = await storage.get(KV_MERGED_CONFIG)
-        || await storage.get(KV_MERGED_CONFIG_FULL);
-      if (!cached) {
-        return c.json({ error: 'No config available yet.' }, 503);
-      }
-      stage = 'quality-filter';
-      cached = await filterExcludedQualitySites(cached);
-      stage = 'live-output-mode';
-      cached = await applyLiveOutputMode(cached, {
-        attachLives: await shouldAttachLives(await loadLiveDistribution(storage), ctx.authCode),
-      });
-      stage = 'source-distribution';
-      cached = await applyClientContextToConfigBody(cached, ctx);
-      stage = 'serialize-response';
-      const response = configBody(cached, {
+      const headers: Record<string, string> = {
         'Content-Type': 'application/json; charset=utf-8',
-        'Cache-Control': 'no-store, no-cache, must-revalidate',
+        'Cache-Control': CONFIG_RESPONSE_CACHE_CONTROL,
         'Access-Control-Allow-Origin': '*',
         'Content-Disposition': 'attachment; filename="tvbox-config-full.json"',
-      });
-      return response;
+      };
+      const cacheKey = configResponseCacheKey('full', ctx.rootBaseUrl, ctx.authPrefix);
+      const cachedResponse = storage.getCachedResponse(cacheKey);
+      if (cachedResponse !== null) {
+        if (cachedResponse.stale) {
+          const refreshTask = storage.revalidateCachedResponse(
+            cacheKey,
+            () => buildFullConfigPayload(ctx),
+            (error) => logger.errorFields('routes', 'full-config-background-refresh-failed', {
+              stage: fullConfigErrorStage(error, 'background-refresh'),
+              message: error instanceof Error ? error.message : String(error),
+            }),
+          );
+          scheduleBackgroundTask(c, refreshTask);
+        }
+        return configBody(
+          cachedResponse.body,
+          headers,
+          c.req.header('If-None-Match'),
+          cachedResponse.etag,
+        );
+      }
+
+      stage = 'build-full-config';
+      const payload = await buildFullConfigPayload(ctx);
+      if (!payload) {
+        return c.json({ error: 'No config available yet.' }, 503);
+      }
+      storage.putCachedResponse(cacheKey, payload.body, payload.etag);
+      return configBody(payload.body, headers, c.req.header('If-None-Match'), payload.etag);
     } catch (error: unknown) {
       const message = error instanceof Error ? error.message : String(error);
-      logger.errorFields('routes', 'config-full-failed', { stage, message });
+      logger.errorFields('routes', 'config-full-failed', {
+        stage: fullConfigErrorStage(error, stage),
+        message,
+      });
       return c.json({ error: 'Full config processing failed.', code: 'config_full_failed' }, 500);
     }
   };
@@ -1731,7 +1995,6 @@ export function createApp(deps: AppDeps): Hono {
       vercel: body.vercel?.replace(/\/+$/, '') || undefined,
     };
     await storage.put(KV_EDGE_PROXIES, JSON.stringify(clean));
-    storage.clear();
     return c.json({ success: true, ...clean });
   });
 
@@ -2414,6 +2677,7 @@ export function createApp(deps: AppDeps): Hono {
   // ─── JAR 代理 ─────────────────────────────────────────
   if (config.workerBaseUrl) {
     // CF 版：用 CF Cache + KV 二进制缓存
+    const failureScope = jarFailureScope(config);
     const handleCfJar = async (c: any) => {
       const baseUrl = await resolveBaseUrl(c);
       if (baseUrl instanceof Response) return baseUrl;
@@ -2421,14 +2685,42 @@ export function createApp(deps: AppDeps): Hono {
       if (authResolved.response) return authResolved.response;
       const rawKey = c.req.param('key');
       const key = normalizeJarRequestKey(rawKey);
+      const expectedMd5 = isMd5Key(key) ? key : null;
 
       // 1. 查 CF Cache
       const cache = (caches as any).default as Cache;
       const cacheKey = new Request(c.req.url);
       const cached = await cache.match(cacheKey);
       if (cached) {
-        c.executionCtx.waitUntil(markJarReady(storage, key));
-        return cached;
+        if (cached.headers.get('X-TVBox-Jar-Validated') === '1') {
+          clearJarFailure(failureScope, key);
+          scheduleBackgroundTask(c, markJarReady(storage, key).catch(() => {}));
+          return cached;
+        }
+        const cachedBytes = new Uint8Array(await cached.arrayBuffer());
+        const validation = validateJarBytes(cachedBytes, isMd5Key(key) ? key : null);
+        if (validation.valid) {
+          clearJarFailure(failureScope, key);
+          const response = new Response(cachedBytes, {
+            headers: {
+              'Content-Type': 'application/octet-stream',
+              'Cache-Control': `public, max-age=${isMd5Key(key) ? 86400 : 21600}`,
+              'Access-Control-Allow-Origin': '*',
+              'X-TVBox-Jar-Validated': '1',
+            },
+          });
+          scheduleBackgroundTask(
+            c,
+            Promise.all([
+              cache.put(cacheKey, response.clone()),
+              markJarReady(storage, key),
+            ]).then(() => undefined),
+          );
+          return response;
+        }
+        console.log(`[jar-proxy] Rejected legacy cached JAR ${key}: zip=${validation.zipValid} md5=${validation.md5Verified}`);
+        await cache.delete(cacheKey).catch(() => false);
+        await removeJarReady(storage, key).catch(() => {});
       }
 
       const ttl = isMd5Key(key) ? 86400 : 21600; // MD5 key → 24h, URL hash → 6h
@@ -2436,24 +2728,44 @@ export function createApp(deps: AppDeps): Hono {
         'Content-Type': 'application/octet-stream',
         'Cache-Control': `public, max-age=${ttl}`,
         'Access-Control-Allow-Origin': '*',
+        'X-TVBox-Jar-Validated': '1',
       };
 
       // 2. 优先读 KV 预缓存二进制。聚合阶段已预写入时，客户端无需等待慢上游。
       const binBase64 = await storage.get('jar_bin:' + key);
       if (binBase64) {
-        const binary = base64ToUint8Array(binBase64);
-        const response = new Response(binary, { headers: binaryHeaders });
-        c.executionCtx.waitUntil(Promise.all([
-          cache.put(cacheKey, response.clone()),
-          markJarReady(storage, key),
-        ]).then(() => undefined));
-        return response;
+        try {
+          const binary = base64ToUint8Array(binBase64);
+          const validation = validateJarBytes(binary, expectedMd5);
+          if (validation.valid) {
+            clearJarFailure(failureScope, key);
+            const response = new Response(binary, { headers: binaryHeaders });
+            scheduleBackgroundTask(
+              c,
+              Promise.all([
+                cache.put(cacheKey, response.clone()),
+                markJarReady(storage, key),
+              ]).then(() => undefined),
+            );
+            return response;
+          }
+          console.log(`[jar-proxy] Rejected cached JAR binary ${key}: zip=${validation.zipValid} md5=${validation.md5Verified}`);
+          await removeJarReady(storage, key).catch(() => {});
+        } catch (error: unknown) {
+          console.log(`[jar-proxy] Invalid cached JAR binary ${key}: ${error instanceof Error ? error.message : error}`);
+          await removeJarReady(storage, key).catch(() => {});
+        }
+      }
+
+      const backoffSeconds = jarFailureRetrySeconds(failureScope, key);
+      if (backoffSeconds > 0) {
+        return jarFailureResponse(c, backoffSeconds);
       }
 
       // 3. 查 KV 原始 URL
       const originalUrl = await lookupJarUrl(key, storage);
       if (!originalUrl) {
-        return c.json({ error: 'Unknown JAR key' }, 404);
+        return c.json({ error: 'Unknown JAR key' }, 404, { 'Cache-Control': 'no-store' });
       }
 
       // 4. 回源必须带超时，避免上游卡住整个客户端启动。
@@ -2466,12 +2778,23 @@ export function createApp(deps: AppDeps): Hono {
         });
 
         if (resp.ok) {
-          const response = new Response(resp.body, { headers: binaryHeaders });
-          c.executionCtx.waitUntil(Promise.all([
-            cache.put(cacheKey, response.clone()),
-            markJarReady(storage, key),
-          ]).then(() => undefined));
-          return response;
+          const binary = new Uint8Array(await resp.arrayBuffer());
+          const validation = validateJarBytes(binary, expectedMd5);
+          if (validation.valid) {
+            clearJarFailure(failureScope, key);
+            const response = new Response(binary, { headers: binaryHeaders });
+            scheduleBackgroundTask(
+              c,
+              Promise.all([
+                cache.put(cacheKey, response.clone()),
+                markJarReady(storage, key),
+              ]).then(() => undefined),
+            );
+            return response;
+          }
+          console.log(`[jar-proxy] Rejected origin JAR ${key}: zip=${validation.zipValid} md5=${validation.md5Verified}`);
+          await removeJarReady(storage, key).catch(() => {});
+          return jarFailureResponse(c, noteJarFailure(failureScope, key));
         }
 
         console.log(`[jar-proxy] Origin returned ${resp.status} for ${key}`);
@@ -2481,13 +2804,14 @@ export function createApp(deps: AppDeps): Hono {
         clearTimeout(timer);
       }
 
-      return c.json({ error: 'JAR unavailable from origin and no binary cache' }, 502);
+      return jarFailureResponse(c, noteJarFailure(failureScope, key));
     };
     app.get('/jar/:key', handleCfJar);
     app.get('/auth/:code/jar/:key', handleCfJar);
   } else if (config.localBaseUrl) {
-    // Node.js 版：文件缓存 + 流式透传。不要先 await arrayBuffer，否则 4MB JAR
-    // 会等到完整下载完才向 TVBox 发首包；缓存写入放到后台完成。
+    const failureScope = jarFailureScope(config);
+    // Node.js 版：文件缓存。回源必须先完整读取并校验 ZIP/MD5，
+    // 校验通过后原子写盘再返回，坏包不会污染缓存或下发给客户端。
     const fs = require('fs');
     const pathMod = require('path');
     const jarCacheDir = pathMod.resolve(process.env.DATA_DIR || pathMod.join(process.cwd(), 'data'), 'jars');
@@ -2496,18 +2820,58 @@ export function createApp(deps: AppDeps): Hono {
     // 过期缓存可先返回、后台刷新。Render 保活实例上可避免每轮 TTL 到期后
     // 用户再次等待完整 JAR 下载。
     const backgroundRefreshes = new Map<string, Promise<void>>();
-    function refreshJarInBackground(key: string, originalUrl: string, cachePath: string): void {
+    const JAR_UPSTREAM_TIMEOUT_MS = 7000;
+    function writeJarCacheAtomically(cachePath: string, bytes: Uint8Array): void {
+      const tmpPath = `${cachePath}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2)}.tmp`;
+      try {
+        fs.writeFileSync(tmpPath, Buffer.from(bytes));
+        fs.renameSync(tmpPath, cachePath);
+      } finally {
+        try {
+          if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+        } catch {}
+      }
+    }
+    function readValidatedCachedJar(
+      cachePath: string,
+      expectedMd5: string | null,
+    ): { state: 'missing' } | { state: 'invalid' } | { state: 'valid'; bytes: Uint8Array; mtimeMs: number } {
+      if (!fs.existsSync(cachePath)) return { state: 'missing' };
+      try {
+        const stat = fs.statSync(cachePath);
+        const bytes = new Uint8Array(fs.readFileSync(cachePath));
+        if (validateJarBytes(bytes, expectedMd5).valid) {
+          return { state: 'valid', bytes, mtimeMs: stat.mtimeMs };
+        }
+        fs.unlinkSync(cachePath);
+        return { state: 'invalid' };
+      } catch {
+        try {
+          if (fs.existsSync(cachePath)) fs.unlinkSync(cachePath);
+        } catch {}
+        return { state: 'invalid' };
+      }
+    }
+    function refreshJarInBackground(
+      key: string,
+      originalUrl: string,
+      cachePath: string,
+      expectedMd5: string | null,
+    ): void {
       if (backgroundRefreshes.has(key)) return;
       const task = (async () => {
         const resp = await fetch(originalUrl, {
           headers: { 'User-Agent': 'okhttp/3.12.0' },
+          signal: AbortSignal.timeout(JAR_UPSTREAM_TIMEOUT_MS),
         });
         if (!resp.ok) throw new Error('HTTP ' + resp.status);
-        const buffer = Buffer.from(await resp.arrayBuffer());
-        const tmpPath = cachePath + '.tmp';
-        fs.writeFileSync(tmpPath, buffer);
-        fs.renameSync(tmpPath, cachePath);
-        console.log('[jar-proxy] Refreshed ' + key + '.jar (' + (buffer.length / 1024).toFixed(1) + ' KB)');
+        const bytes = new Uint8Array(await resp.arrayBuffer());
+        const validation = validateJarBytes(bytes, expectedMd5);
+        if (!validation.valid) {
+          throw new Error(`integrity check failed (zip=${validation.zipValid}, md5=${validation.md5Verified})`);
+        }
+        writeJarCacheAtomically(cachePath, bytes);
+        console.log('[jar-proxy] Refreshed ' + key + '.jar (' + (bytes.byteLength / 1024).toFixed(1) + ' KB)');
       })()
         .catch((error: unknown) => {
           console.log('[jar-proxy] Background refresh error for ' + key + ': ' + (error instanceof Error ? error.message : error));
@@ -2523,6 +2887,7 @@ export function createApp(deps: AppDeps): Hono {
       if (authResolved.response) return authResolved.response;
       const rawKey = c.req.param('key');
       const key = normalizeJarRequestKey(rawKey);
+      const expectedMd5 = isMd5Key(key) ? key : null;
 
       const cachePath = pathMod.join(jarCacheDir, `${key}.jar`);
       const ttl = isMd5Key(key) ? 86400_000 : 21600_000;
@@ -2530,70 +2895,74 @@ export function createApp(deps: AppDeps): Hono {
         'Content-Type': 'application/octet-stream',
         'Cache-Control': `public, max-age=${ttl / 1000}`,
         'Access-Control-Allow-Origin': '*',
+        'X-TVBox-Jar-Validated': '1',
       };
 
       // 文件缓存命中无需先查远端映射。启动预热/上一次请求写入后，这里直接
       // 返回本地字节，并异步补齐就绪索引。
-      if (fs.existsSync(cachePath)) {
-        const stat = fs.statSync(cachePath);
-        const data = fs.readFileSync(cachePath);
+      const cachedFile = readValidatedCachedJar(cachePath, expectedMd5);
+      if (cachedFile.state === 'valid') {
+        clearJarFailure(failureScope, key);
         void markJarReady(storage, key).catch(() => {});
-        if (Date.now() - stat.mtimeMs >= ttl) {
+        if (Date.now() - cachedFile.mtimeMs >= ttl) {
           void lookupJarUrl(key, storage).then((originalUrl) => {
-            if (originalUrl) refreshJarInBackground(key, originalUrl, cachePath);
+            if (originalUrl) refreshJarInBackground(key, originalUrl, cachePath, expectedMd5);
           });
         }
-        return new Response(data, { headers: cacheHeaders });
+        return new Response(cachedFile.bytes, { headers: cacheHeaders });
+      }
+      if (cachedFile.state === 'invalid') {
+        console.log(`[jar-proxy] Removed invalid cached file for ${key}`);
+        void removeJarReady(storage, key).catch(() => {});
+      }
+
+      const backoffSeconds = jarFailureRetrySeconds(failureScope, key);
+      if (backoffSeconds > 0) {
+        return jarFailureResponse(c, backoffSeconds);
       }
 
       const originalUrl = await lookupJarUrl(key, storage);
       if (!originalUrl) {
-        return c.json({ error: 'Unknown JAR key' }, 404);
+        return c.json({ error: 'Unknown JAR key' }, 404, { 'Cache-Control': 'no-store' });
       }
 
       try {
         const resp = await fetch(originalUrl, {
           headers: { 'User-Agent': 'okhttp/3.12.0' },
+          signal: AbortSignal.timeout(JAR_UPSTREAM_TIMEOUT_MS),
         });
         if (!resp.ok) {
           console.log(`[jar-proxy] Origin returned ${resp.status} for ${key}`);
-        } else if (resp.body) {
-          // 用 tee 分出一条流给客户端、另一条流后台写缓存，避免重复请求上游。
-          const [clientBody, cacheBody] = resp.body.tee();
-          void (async () => {
+        } else {
+          const bytes = new Uint8Array(await resp.arrayBuffer());
+          const validation = validateJarBytes(bytes, expectedMd5);
+          if (validation.valid) {
+            clearJarFailure(failureScope, key);
             try {
-              const reader = cacheBody.getReader();
-              const chunks: Uint8Array[] = [];
-              while (true) {
-                const { done, value } = await reader.read();
-                if (done) break;
-                if (value) chunks.push(value);
-              }
-              const buffer = Buffer.concat(chunks.map(chunk => Buffer.from(chunk)));
-              const tmpPath = pathMod.join(jarCacheDir, key + '.jar.tmp');
-              const targetPath = pathMod.join(jarCacheDir, key + '.jar');
-              fs.writeFileSync(tmpPath, buffer);
-              fs.renameSync(tmpPath, targetPath);
-              await markJarReady(storage, key);
-              console.log('[jar-proxy] Cached ' + key + '.jar (' + (buffer.length / 1024).toFixed(1) + ' KB)');
+              writeJarCacheAtomically(cachePath, bytes);
             } catch (error: unknown) {
-              console.log('[jar-proxy] Cache write error for ' + key + ': ' + (error instanceof Error ? error.message : error));
+              console.log(`[jar-proxy] Cache write error for ${key}: ${error instanceof Error ? error.message : error}`);
             }
-          })();
-          return new Response(clientBody, { headers: cacheHeaders });
+            void markJarReady(storage, key).catch(() => {});
+            console.log('[jar-proxy] Cached ' + key + '.jar (' + (bytes.byteLength / 1024).toFixed(1) + ' KB)');
+            return new Response(bytes, { headers: cacheHeaders });
+          }
+          console.log(`[jar-proxy] Rejected origin JAR ${key}: zip=${validation.zipValid} md5=${validation.md5Verified}`);
+          void removeJarReady(storage, key).catch(() => {});
         }
       } catch (error: unknown) {
         console.log(`[jar-proxy] Origin fetch error for ${key}: ${error instanceof Error ? error.message : error}`);
       }
 
       // 上游暂时失败时，过期文件仍可作为可用兜底。
-      if (fs.existsSync(cachePath)) {
-        const data = fs.readFileSync(cachePath);
+      const fallbackFile = readValidatedCachedJar(cachePath, expectedMd5);
+      if (fallbackFile.state === 'valid') {
+        clearJarFailure(failureScope, key);
         void markJarReady(storage, key).catch(() => {});
-        return new Response(data, { headers: cacheHeaders });
+        return new Response(fallbackFile.bytes, { headers: cacheHeaders });
       }
 
-      return c.json({ error: 'JAR unavailable from origin' }, 502);
+      return jarFailureResponse(c, noteJarFailure(failureScope, key));
     };
     app.get('/jar/:key', handleNodeJar);
     app.get('/auth/:code/jar/:key', handleNodeJar);
@@ -4041,7 +4410,6 @@ export function createApp(deps: AppDeps): Hono {
       gradient: body.gradient || '',
     };
     await storage.put(KV_BG_SETTINGS, JSON.stringify(cfg));
-    storage.clear();
     return c.json({ success: true, ...cfg });
   });
 
@@ -4072,7 +4440,7 @@ export function createApp(deps: AppDeps): Hono {
     try {
       // 等待入口确认聚合已进入 running（或已有任务正在运行），再返回 202；
       // 不能让“调度 Promise 已创建”冒充“任务已真正启动”。
-      const result = await deps.triggerRefresh();
+      const result = await triggerRefresh();
       const normalized: AggregationTriggerResult = result ?? {
         started: true,
         running: false,
@@ -4277,7 +4645,6 @@ export function createApp(deps: AppDeps): Hono {
     const overrides = await loadLiveAttachOverrides();
     overrides[code] = body.enabled;
     await storage.put(KV_LIVE_ATTACH_AUTH, JSON.stringify(overrides));
-    storage.clear();
     return c.json({ success: true, code, enabled: body.enabled });
   });
 
@@ -4370,7 +4737,7 @@ export function createApp(deps: AppDeps): Hono {
       return c.json({ success: true, disabled: body.disabled, patched: true });
     }
     await markOutputDirty();
-    try { await deps.triggerRefresh(); } catch { /* best effort */ }
+    try { await triggerRefresh(); } catch { /* best effort */ }
     return c.json({ success: true, disabled: body.disabled, patched: false });
   });
 
@@ -4393,7 +4760,7 @@ export function createApp(deps: AppDeps): Hono {
     await markOutputDirty();
     // 开关影响源集合，先按当前候选树立即重建；随后再触发完整聚合刷新。
     const rebuild = await rebuildLiveOutputSafe('ignore-aggregated-lives');
-    try { await deps.triggerRefresh(); } catch { /* best effort */ }
+    try { await triggerRefresh(); } catch { /* best effort */ }
     return c.json({ success: true, ignore: body.ignore, rebuild });
   });
 
@@ -4417,7 +4784,7 @@ export function createApp(deps: AppDeps): Hono {
     await markOutputDirty();
     // 模式影响每个频道的线路聚合方式，先立即重建，避免旧模式输出继续命中断路。
     const rebuild = await rebuildLiveOutputSafe('merge-mode');
-    try { await deps.triggerRefresh(); } catch { /* best effort */ }
+    try { await triggerRefresh(); } catch { /* best effort */ }
     return c.json({ success: true, mode, rebuild });
   });
 
@@ -4434,7 +4801,6 @@ export function createApp(deps: AppDeps): Hono {
     }
     const body = await c.req.json<{ enabled: boolean }>();
     await storage.put(KV_SMART_BASE_URL_ENABLED, body.enabled ? 'true' : 'false');
-    storage.clear();
     return c.json({ success: true, enabled: body.enabled });
   });
 

@@ -10,6 +10,13 @@ import { livePrepareStateMatchesInputs, loadLivePrepareState, runLivePrepareChun
 import { loadLivePrepareInputs } from './core/live-inputs';
 import { repairLiveProxyTextReadiness } from './core/live-source';
 import { rebuildLiveOutput } from './core/live-output';
+import { serveConfigWithEdgeCache } from './core/config-edge-cache';
+import {
+  handleRenderEdgeRequest,
+  isRenderEdgeRequest,
+  warmRenderUpstream,
+  warmTvgateUpstream,
+} from './core/render-edge-proxy';
 import { DEFAULT_SPEED_TIMEOUT_MS, DEFAULT_SITE_TIMEOUT_MS, DEFAULT_FETCH_TIMEOUT_MS, DEFAULT_SPEED_TEST_CONCURRENCY, DEFAULT_SPEED_TEST_BUDGET_MS, KV_CRON_INTERVAL, KV_CRON_TIME, KV_LAST_UPDATE, KV_AGGREGATION_STATUS, KV_MERGED_CONFIG, DEFAULT_CRON_INTERVAL, DEFAULT_CRON_TIME, normalizeCronTime } from './core/config';
 import { currentAggregationPhase } from './core/logger';
 import {
@@ -81,6 +88,7 @@ function buildConfig(env: CfEnv): AppConfig {
 }
 
 const QUALITY_CHUNK_SIZE = 40;
+const RENDER_SERVICE_WARMUP_CRON = '*/5 * * * *';
 
 function zonedDateTimeParts(date: Date, timezone: string): { year: number; month: number; day: number; hour: number; minute: number } {
   const formatter = new Intl.DateTimeFormat('en-CA', {
@@ -313,6 +321,10 @@ async function runQualityChunkWithStatus(storage: Storage, requestedMode?: Searc
 }
 export default {
   async fetch(request: Request, env: CfEnv, ctx: ExecutionContext): Promise<Response> {
+    if (isRenderEdgeRequest(request)) {
+      return handleRenderEdgeRequest(request, ctx);
+    }
+
     const storage = createCachedStorage(env);
     const config = buildConfig(env);
 
@@ -354,10 +366,25 @@ export default {
       aggregationStatus: () => readAggregationStatus(storage),
     });
 
-    return app.fetch(request, env, ctx);
+    return serveConfigWithEdgeCache(
+      request,
+      ctx,
+      (requestOverride = request) => app.fetch(requestOverride, env, ctx),
+    );
   },
 
-  async scheduled(_event: ScheduledEvent, env: CfEnv, ctx: ExecutionContext): Promise<void> {
+  async scheduled(event: ScheduledEvent, env: CfEnv, ctx: ExecutionContext): Promise<void> {
+    if (event.cron === RENDER_SERVICE_WARMUP_CRON) {
+      // 主站和网关分别保活，任一服务异常都不能阻断另一个服务的唤醒。
+      const [renderReady, gatewayReady] = await Promise.all([
+        warmRenderUpstream(),
+        warmTvgateUpstream(),
+      ]);
+      if (!renderReady) console.warn('[scheduled] Render origin warmup failed');
+      if (!gatewayReady) console.warn('[scheduled] Render gateway warmup failed');
+      return;
+    }
+
     const storage = createCachedStorage(env);
     const config = buildConfig(env);
 

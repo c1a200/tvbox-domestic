@@ -20,7 +20,12 @@ import * as dns from 'dns';
 import { createApp } from './routes';
 import { runAggregation } from './aggregator';
 import { syncUpstreamSources } from './core/upstream-sync';
-import { collectJarEntriesForSites, prefetchJarBinaries } from './core/jar-proxy';
+import {
+  collectJarEntriesForSites,
+  JAR_PREFETCH_NODE_MAX_ENTRIES,
+  KV_JAR_URL_INDEX,
+  prefetchJarBinaries,
+} from './core/jar-proxy';
 import { runChannelProbe, isProbeEnabled } from './core/channel-probe';
 import {
   CHANNEL_PROBE_RESULT_VERSION,
@@ -67,6 +72,7 @@ import {
   dailyCronFromTime,
 } from './core/config';
 import type { Storage } from './storage/interface';
+import { MemoryCachedStorage } from './storage/cached';
 import type { AppConfig, SearchQualityRunMode, ChannelProbeTrigger, ChannelProbeEvaluationMode } from './core/types';
 
 // 加载 .env（嵌入式/无文件系统环境下容错：nodejs-mobile 无 .env，依赖注入的环境变量）
@@ -109,7 +115,10 @@ async function warmCachedJarBinaries(storage: Storage): Promise<void> {
     const entries = collectJarEntriesForSites(parsed.sites || [], parsed.spider);
     if (entries.length === 0) return;
     console.log('[jar-proxy] Startup warm: ' + entries.length + ' cached type=3 JARs');
-    await prefetchJarBinaries(storage, entries, { writeBinary: createJarBinaryWriter() });
+    await prefetchJarBinaries(storage, entries, {
+      writeBinary: createJarBinaryWriter(),
+      maxEntries: JAR_PREFETCH_NODE_MAX_ENTRIES,
+    });
   } catch (error: unknown) {
     console.warn('[jar-proxy] Startup warm failed:', error instanceof Error ? error.message : String(error));
   }
@@ -189,6 +198,26 @@ function createStorage(): Storage {
   return localStorage;
 }
 
+let liveRebuildInFlight: Promise<void> | null = null;
+
+function triggerLiveRebuildDeduped(storage: Storage, reason = 'request-recovery'): Promise<void> {
+  if (!liveRebuildInFlight) {
+    liveRebuildInFlight = rebuildLiveOutput(storage, { reason })
+      .then(() => undefined)
+      .catch((error: unknown) => {
+        console.warn(
+          '[live] Background rebuild failed:',
+          error instanceof Error ? error.message : String(error),
+        );
+        throw error;
+      })
+      .finally(() => {
+        liveRebuildInFlight = null;
+      });
+  }
+  return liveRebuildInFlight;
+}
+
 // ─── 配置 ────────────────────────────────────────────────
 
 async function buildConfig(port: number): Promise<AppConfig> {
@@ -251,7 +280,10 @@ function intervalLabel(minutes: number): string {
 }
 
 async function main() {
-  const storage = createStorage();
+  const rawStorage = createStorage();
+  const storage = rawStorage instanceof MemoryCachedStorage
+    ? rawStorage
+    : new MemoryCachedStorage(rawStorage);
   const port = parseInt(process.env.PORT || '') || 5678;
   const config = await buildConfig(port);
 
@@ -820,9 +852,13 @@ async function main() {
 
     let cachedConfig: string | null = null;
     let lastUpdate: string | null = null;
+    let jarUrlIndex: string | null = null;
     try {
-      cachedConfig = await storage.get(KV_MERGED_CONFIG);
-      lastUpdate = await storage.get(KV_LAST_UPDATE);
+      [cachedConfig, lastUpdate, jarUrlIndex] = await Promise.all([
+        storage.get(KV_MERGED_CONFIG),
+        storage.get(KV_LAST_UPDATE),
+        storage.get(KV_JAR_URL_INDEX),
+      ]);
     } catch (err) {
       console.warn('[aggregation] Failed to inspect startup cache:', err);
     }
@@ -831,15 +867,22 @@ async function main() {
     const cacheAgeMs = Number.isFinite(parsedLastUpdate) ? Date.now() - parsedLastUpdate : null;
     const hasFreshCache = Boolean(cachedConfig)
       && (lastUpdate === null || (cacheAgeMs !== null && cacheAgeMs >= 0 && cacheAgeMs <= startupAggregationMaxAgeMs));
-    const delayMs = hasFreshCache ? startupAggregationWarmDelayMs : startupAggregationDelayMs;
+    const needsJarRecovery = hasFreshCache
+      && Boolean(cachedConfig && /\/jar\//i.test(cachedConfig))
+      && !jarUrlIndex;
+    const delayMs = needsJarRecovery
+      ? startupAggregationDelayMs
+      : (hasFreshCache ? startupAggregationWarmDelayMs : startupAggregationDelayMs);
 
-    if (hasFreshCache && startupAggregationWarmDelayMs === 0) {
+    if (hasFreshCache && startupAggregationWarmDelayMs === 0 && !needsJarRecovery) {
       console.log('[aggregation] Fresh cached config found; skipping automatic startup aggregation');
       void scheduleFullChannelProbeIfDue("startup", startupChannelProbeDelayMs);
       return;
     }
 
-    if (hasFreshCache) {
+    if (needsJarRecovery) {
+      console.log('[aggregation] Fresh cached config references /jar/ without jar_url_index; scheduling recovery aggregation in ' + delayMs + 'ms');
+    } else if (hasFreshCache) {
       console.log('[aggregation] Fresh cached config found; delaying automatic aggregation by ' + delayMs + 'ms');
     } else if (cachedConfig) {
       console.log('[aggregation] Cached config is stale; scheduling aggregation in ' + delayMs + 'ms');
@@ -859,6 +902,7 @@ async function main() {
     storage,
     config,
     triggerRefresh: runWithGuard,
+    triggerLiveRebuild: (reason) => triggerLiveRebuildDeduped(storage, reason),
     triggerQuality: runQualityWithGuard,
     enableChannelProbe: true,
     triggerChannelProbe: (trigger = "manual", evaluationMode = "incremental") =>

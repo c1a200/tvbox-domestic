@@ -5,6 +5,7 @@ import { readFileSync, writeFileSync, existsSync, mkdirSync, renameSync } from '
 import { dirname } from 'path';
 
 export class JsonFileStorage implements Storage {
+  readonly localWriteBackfill = true;
   private data: Record<string, string>;
   private filePath: string;
 

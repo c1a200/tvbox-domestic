@@ -58,6 +58,7 @@ export const DURABLE_STORAGE_KEYS = new Set<string>([
   'merged_config',
   'merged_config_full',
   'startup_site_pool',
+  'jar_url_index',
   'last_update',
   'live_merged_data',
   'live_merged_txt',
@@ -104,8 +105,8 @@ export const LOCAL_ONLY_STORAGE_KEYS = new Set<string>([
 ]);
 
 export const LOCAL_ONLY_STORAGE_PREFIXES = [
-  // Render 的 JAR URL 映射可由配置重建，不能同步到 CF KV。
-  // 否则每轮 JAR 改写都会消耗远程写额度，挤占删除源、保存配置等关键写入。
+  // 单项 jar:<key> 回填和 jar_bin 二进制只保存在本机；跨重启恢复依赖低频、
+  // 只增不减的 durable jar_url_index，避免每轮改写放大远程 KV 写入。
   'jar:',
   'jar_bin:',
   OUTBOX_VALUE_PREFIX,
@@ -144,6 +145,7 @@ function maskId(value: string | undefined): string | undefined {
 }
 
 export class HybridStorage implements Storage {
+  readonly localWriteBackfill = true;
   private local: Storage;
   private remote: Storage;
 

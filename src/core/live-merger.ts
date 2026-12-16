@@ -352,6 +352,20 @@ function sanitizeTxtLabel(label: string, fallback: string): string {
   return cleaned || fallback;
 }
 
+function encodeTxtSourceLabel(label: string): string {
+  return label.replace(/%/g, '%25').replace(/#/g, '%23');
+}
+
+function decodeTxtSourceLabel(label: string): string {
+  return label.replace(/%(23|25)/gi, (_, hex: string) => String.fromCharCode(parseInt(hex, 16)));
+}
+
+function serializeLiveUrlForTxt(url: string): string {
+  const trimmed = url.trim();
+  const { bare, label } = splitLiveUrlLabel(trimmed);
+  return label ? `${bare}$${encodeTxtSourceLabel(label)}` : trimmed;
+}
+
 /**
  * 频道自然排序：央视主频道按 CCTV 数字顺序排列，5+ 紧跟在 5 后，
  * 其他频道再用中文数字感知比较，避免上游顺序导致 CCTV1/2/3 乱序。
@@ -481,7 +495,7 @@ function formatLiveGroupsAsTxtInternal(
         : groupName;
       lines.push(`${pageGroupName},#genre#`);
       for (const channel of pageChannels) {
-        lines.push(`${channel.name},${channel.urls.join('#')}`);
+        lines.push(`${channel.name},${channel.urls.map(serializeLiveUrlForTxt).join('#')}`);
       }
     }
   }
@@ -1417,9 +1431,9 @@ export function mergeAggregatedLiveGroups(
 /**
  * 将运行时 TXT 恢复为最小频道树。
  *
- * /live 输出中每条线路形如 `URL#源标签`，而 parseLiveContent 的 TXT 分支
- * 会按 URL 拆分并丢弃标签。这里反序列化时重新拼回运行时标签形态，
- * 以保证重启后仍可提取当前下发前沿并继续做频道级测速。
+ * /live 输出中每条线路形如 `URL$源名%23短哈希`，转义的 `#` 不会再被客户端
+ * 当成线路分隔符。这里兼容旧版 `URL$源名#短哈希` 与 `URL#源名#短哈希`，
+ * 反序列化时恢复内部标签形态，以便重启后继续按源过滤和测速。
  */
 export function parseLiveGroupsFromTxt(content: string): TVBoxLiveGroup[] {
   const groups = new Map<string, TVBoxLiveChannel[]>();
@@ -1435,12 +1449,15 @@ export function parseLiveGroupsFromTxt(content: string): TVBoxLiveGroup[] {
       currentGroup = name || '其他';
       continue;
     }
-    // 运行时 TXT 形如 `URL$源名#短哈希#URL$源名#短哈希`，必须按“下一个 URL”
-    // 切分，不能按裸 `#` 切分，否则会丢掉源标签，导致重启后无法按源过滤与匹配测速。
     const urls = right
       .split(/[#;](?=https?:\/\/)/i)
       .map((value) => value.trim())
-      .filter((value) => /^https?:\/\//i.test(value));
+      .filter((value) => /^https?:\/\//i.test(value))
+      .map((value) => {
+        const { bare, label } = splitLiveUrlLabel(value);
+        const decoded = label ? decodeTxtSourceLabel(label) : '';
+        return decoded ? `${bare}$${decoded}` : bare;
+      });
     if (!name || urls.length === 0) continue;
     const list = groups.get(currentGroup) || [];
     list.push({ name, urls });
@@ -2162,15 +2179,18 @@ function isLiveSourceLabelToken(value: string): boolean {
 /**
  * 从合并输出中拆分「裸 URL」与「源标签」。
  *
- * 合并树的正式格式是 `URL$源标签`；运行时 TXT 会写成 `URL#源标签`，
- * 因此两种形态都要兼容。`#` 分支只接受 `源名#短哈希` 的严格标签形态，
- * 避免把普通 URL fragment 截成裸 URL。
+ * 合并树的正式格式是 `URL$源标签`；旧版运行时 TXT 会写成 `URL#源标签`，
+ * 因此两种形态都要兼容。`$` 分支解码 TXT 专用转义，`#` 分支只接受
+ * `源名#短哈希` 的严格标签形态，避免把普通 URL fragment 截成裸 URL。
  */
 function splitLiveUrlLabel(url: string): { bare: string; label: string } {
   const trimmed = url.trim();
   const dollar = trimmed.lastIndexOf('$');
   if (dollar > 0 && dollar < trimmed.length - 1) {
-    return { bare: trimmed.slice(0, dollar), label: trimmed.slice(dollar + 1) };
+    return {
+      bare: trimmed.slice(0, dollar),
+      label: trimmed.slice(dollar + 1),
+    };
   }
 
   const hash = trimmed.lastIndexOf('#');

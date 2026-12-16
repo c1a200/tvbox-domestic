@@ -516,6 +516,7 @@ const {
   parseLiveCandidatePool,
   formatAggregatedLiveGroupsAsTxt,
   parseLiveGroupsFromTxt,
+  liveUrlSourceLabel,
   reorderGroupsBySourcePriority,
   serializeLiveCandidatePool,
   normalizeSourceLabelKey,
@@ -597,6 +598,60 @@ const hashLabeledGroups = [{
 assert(
   extractUrlsForSourceLabels(hashLabeledGroups, new Set([normalizeSourceLabelKey('源A#aaaaaaaa')])).length === 1,
   'runtime #source-label form must be parsed without treating the whole hash as a bare URL',
+);
+
+// TXT 中线路分隔符是 #，因此 $ 后的源标签必须转义，避免短哈希被客户端当成伪线路。
+const escapedLabelTxt = formatAggregatedLiveGroupsAsTxt([
+  ...mergedGroups,
+  {
+    group: '央视',
+    channels: [{
+      name: 'CCTV-Percent',
+      urls: ['http://percent.example/live$源%23A#12345678'],
+    }],
+  },
+]);
+for (const line of escapedLabelTxt.split('\n')) {
+  const comma = line.indexOf(',');
+  if (comma <= 0 || line.slice(comma + 1) === '#genre#') continue;
+  const fragments = line.slice(comma + 1).split('#').filter(Boolean);
+  assert(
+    fragments.length > 0 && fragments.every((fragment) => /^https?:\/\//i.test(fragment)),
+    'every TXT fragment after splitting on # must start with an HTTP URL: ' + line,
+  );
+  assert(
+    fragments.every((fragment) => !/^[0-9a-f]{8,64}(?:-\d+)?$/i.test(fragment)),
+    'source hashes must not leak as orphan TXT routes',
+  );
+}
+const escapedLabelParsed = parseLiveGroupsFromTxt(escapedLabelTxt);
+const cctvEscapedUrls = escapedLabelParsed
+  .flatMap((group) => group.channels)
+  .find((channel) => channel.name === 'CCTV-1')
+  .urls;
+assert(
+  cctvEscapedUrls.some((url) => url.endsWith('$源A#aaaaaaaa'))
+    && cctvEscapedUrls.some((url) => url.endsWith('$源B#bbbbbbbb')),
+  'parseLiveGroupsFromTxt must restore escaped source labels',
+);
+assert(
+  liveUrlSourceLabel(cctvEscapedUrls.find((url) => url.includes('源A')) || '') === '源A#aaaaaaaa',
+  'escaped labels must remain usable by source filtering and speed matching',
+);
+const percentEscapedUrl = escapedLabelParsed
+  .flatMap((group) => group.channels)
+  .find((channel) => channel.name === 'CCTV-Percent')
+  .urls[0];
+assert(
+  percentEscapedUrl.endsWith('$源%23A#12345678') && liveUrlSourceLabel(percentEscapedUrl) === '源%23A#12345678',
+  'literal percent escapes in a source label must round-trip without double decoding',
+);
+const legacyRuntimeTxt = '央视,#genre#\nCCTV-1,http://legacy-a.example/live$源A#aaaaaaaa#http://legacy-b.example/live$源B#bbbbbbbb';
+const legacyRuntimeParsed = parseLiveGroupsFromTxt(legacyRuntimeTxt);
+assert(
+  legacyRuntimeParsed[0].channels[0].urls.length === 2
+    && legacyRuntimeParsed[0].channels[0].urls[0].endsWith('$源A#aaaaaaaa'),
+  'legacy runtime TXT with raw # in source labels must remain parseable',
 );
 
 // 频道级最终下发：只允许当前版本已验真线路，未知/TCP/失败线路不得凑数。
@@ -3080,11 +3135,107 @@ async function testLiveFingerprintIncludesCategoryPins() {
   assert(baseline !== channelUrlLimited, 'per-channel URL limit changes must change live output fingerprint');
 }
 
+async function testLiveFingerprintIncludesSelectedSourceTexts() {
+  const memory = new Map();
+  const selectedKey = 'selected-text-fingerprint-key';
+  const unselectedKey = 'unselected-text-fingerprint-key';
+  const oldSelectedUrl = 'http://selected-fingerprint.example/1.m3u8';
+  const newSelectedUrl = 'http://selected-fingerprint.example/2.m3u8';
+  const unselectedUrl = 'http://unselected-fingerprint.example/1.m3u8';
+  const channelTree = [{
+    group: '央视',
+    channels: [{ name: 'CCTV-1', urls: [oldSelectedUrl, newSelectedUrl, unselectedUrl] }],
+  }];
+  const speedMap = Object.fromEntries(
+    [oldSelectedUrl, newSelectedUrl, unselectedUrl].map((url, index) => [url, {
+      speedMs: 100 + index,
+      probedAt: '2026-11-24T00:00:00.000Z',
+      kind: 'm3u8',
+      verification: 'media',
+      probeVersion: CURRENT_PROBE_VERSION,
+    }]),
+  );
+  memory.set('live_merge_mode', 'separated');
+  memory.set('live_proxy_manifest', JSON.stringify({
+    version: 4,
+    signature: 'selected-text-fingerprint',
+    entries: [
+      entry(90, {
+        key: selectedKey,
+        name: '选中源',
+        url: 'https://live.example/selected-fingerprint.txt',
+        textReady: true,
+        health: 'healthy',
+        everSucceeded: true,
+        successfulAt: '2026-11-24T00:00:00.000Z',
+      }),
+      entry(91, {
+        key: unselectedKey,
+        name: '未选中源',
+        url: 'https://live.example/unselected-fingerprint.txt',
+        textReady: true,
+        health: 'healthy',
+        everSucceeded: true,
+        successfulAt: '2026-11-24T00:00:00.000Z',
+      }),
+    ],
+  }));
+  memory.set('live_txt:' + selectedKey, '央视,#genre#\nCCTV-1,' + oldSelectedUrl);
+  memory.set('live_txt:' + unselectedKey, '央视,#genre#\nCCTV-1,' + unselectedUrl);
+  memory.set('channel_merged_tree', JSON.stringify(channelTree));
+  memory.set('channel_speed_map', JSON.stringify(speedMap));
+  const storage = {
+    async get(key) { return memory.has(key) ? memory.get(key) : null; },
+    async put(key, value) { memory.set(key, String(value)); },
+  };
+  const { rebuildLiveOutput } = require(outputOutfile);
+  const policy = {
+    selectionMode: 'simple',
+    maxSources: -1,
+    maxUrlsPerChannel: 9,
+    blockedKeys: [unselectedKey],
+  };
+
+  const baseline = await computeLiveOutputFingerprint(storage, policy);
+  const baselineOutput = await rebuildLiveOutput(storage, { policy });
+  assert(baselineOutput.txt.includes(oldSelectedUrl), 'baseline live output must contain the selected source line');
+  assert(!baselineOutput.txt.includes(unselectedUrl), 'baseline live output must exclude the unselected source');
+
+  // 未选中源的正文变化不应影响指纹或触发重写。
+  memory.set(
+    'live_txt:' + unselectedKey,
+    '央视,#genre#\nCCTV-1,' + unselectedUrl + '#changed',
+  );
+  const afterUnselectedFingerprint = await computeLiveOutputFingerprint(storage, policy);
+  assert(afterUnselectedFingerprint === baseline,
+    'unselected source text must not change live output fingerprint');
+  const afterUnselectedRebuild = await rebuildLiveOutput(storage, { policy });
+  assert(afterUnselectedRebuild.changed === false,
+    'unselected source text change must not rewrite live output');
+  assert(afterUnselectedRebuild.fingerprint === baseline,
+    'unselected source text change must keep the published live output fingerprint');
+
+  // 已选中源的正文变化必须进入指纹并触发输出重写。
+  memory.set('live_txt:' + selectedKey, '央视,#genre#\nCCTV-1,' + newSelectedUrl);
+  const afterSelectedFingerprint = await computeLiveOutputFingerprint(storage, policy);
+  assert(afterSelectedFingerprint !== baseline,
+    'selected source text change must change live output fingerprint');
+  const afterSelectedRebuild = await rebuildLiveOutput(storage, { policy });
+  assert(afterSelectedRebuild.changed === true,
+    'selected source text change must rewrite live output');
+  assert(afterSelectedRebuild.fingerprint === afterSelectedFingerprint,
+    'rebuilt live output must publish the new selected-text fingerprint');
+  assert(afterSelectedRebuild.txt.includes(newSelectedUrl)
+    && !afterSelectedRebuild.txt.includes(oldSelectedUrl),
+  'rebuilt output must follow the current selected source text');
+}
+
 async function main() {
   await testMergedLiveOutputLimitsEachChannel();
   await testCanonicalChannelLimitAfterPlaybackRanking();
   await testConfiguredOutputLimitInBothModes();
   await testLiveFingerprintIncludesCategoryPins();
+  await testLiveFingerprintIncludesSelectedSourceTexts();
   await testHttpBodyClassification();
   await testHttpStatusClassification();
   await testDirectPathFailureClassification();

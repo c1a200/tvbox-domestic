@@ -7,7 +7,13 @@ import { fetchConfigs } from './core/fetcher';
 import { mergeConfigs, cleanLocalRefs, cleanEmptyEntries } from './core/merger';
 import { batchSiteSpeedTest, appendSpeedToName, filterUnreachableSites, type SiteProbeResult } from './core/speedtest';
 import { macCMSToTVBoxSites, processMacCMSForLocal } from './core/maccms';
-import { rewriteJarUrls, prefetchJarBinaries, type JarEntry } from './core/jar-proxy';
+import {
+  JAR_PREFETCH_CF_MAX_ENTRIES,
+  JAR_PREFETCH_NODE_MAX_ENTRIES,
+  rewriteJarUrls,
+  prefetchJarBinaries,
+  type JarEntry,
+} from './core/jar-proxy';
 import { mergeLivesToNative, separatedMergeLives, formatLiveGroupsAsTxt, filterLiveSourcesDetailed, serializeLiveCandidatePool, type LiveSourceInput, type MergeLivesResult } from './core/live-merger';
 import { partitionMergeSourceMetrics, type LiveCategory } from './core/live-quality';
 import { listLiveProxyEntries, pruneLiveProxyManifestToUrls, updateLiveProxyManifest } from './core/live-source';
@@ -748,6 +754,9 @@ async function _runAggregation(storage: Storage, config: AppConfig, startTime: n
   if (jarEntries.length > 0) {
     const prefetchTask = prefetchJarBinaries(storage, jarEntries, {
       writeBinary: options.writeBinary,
+      maxEntries: config.workerBaseUrl
+        ? JAR_PREFETCH_CF_MAX_ENTRIES
+        : JAR_PREFETCH_NODE_MAX_ENTRIES,
     });
     if (options.waitUntil) {
       options.waitUntil(prefetchTask);

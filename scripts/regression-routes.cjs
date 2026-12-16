@@ -1,4 +1,5 @@
 const fs = require('fs');
+const os = require('os');
 const path = require('path');
 const { buildSync } = require('esbuild');
 const crypto = require('crypto');
@@ -17,7 +18,7 @@ buildSync({
   define: { __TEST_EXPOSE__: 'true' },
 });
 
-const { createApp } = require(path.join(outDir, 'routes.cjs'));
+const { createApp, MemoryCachedStorage } = require(path.join(outDir, 'routes.cjs'));
 
 buildSync({
   entryPoints: [path.join(root, 'src/core/search-quota.ts')],
@@ -48,14 +49,49 @@ class TrackingBatchStorage extends MemoryStorage {
     this.batches = 0;
     this.maxPending = 0;
     this.readKeys = [];
+    this.getDelayMs = 5;
   }
   async get(key) {
     if (this.pending === 0) this.batches++;
     this.pending++;
     this.maxPending = Math.max(this.maxPending, this.pending);
     this.readKeys.push(key);
-    await new Promise((resolve) => setTimeout(resolve, 5));
+    await new Promise((resolve) => setTimeout(resolve, this.getDelayMs));
     this.pending--;
+    return super.get(key);
+  }
+}
+
+class InstrumentedCachedStorage extends MemoryCachedStorage {
+  constructor(seed = {}, responseOptions = {}) {
+    super(new TrackingBatchStorage(seed), 15000, new Map(), responseOptions);
+    this.accessedKeys = [];
+    this.lastRefreshPromise = null;
+    this.refreshPromises = [];
+    InstrumentedCachedStorage.last = this;
+  }
+  async get(key) {
+    this.accessedKeys.push(key);
+    return super.get(key);
+  }
+  revalidateCachedResponse(key, loader, onError) {
+    const promise = super.revalidateCachedResponse(key, loader, onError);
+    this.lastRefreshPromise = promise;
+    this.refreshPromises.push(promise);
+    return promise;
+  }
+}
+
+class FaultyCachedStorage extends InstrumentedCachedStorage {
+  constructor(seed = {}, responseOptions = {}) {
+    super(seed, responseOptions);
+    this.failuresRemaining = 0;
+  }
+  async get(key) {
+    if (key === 'merged_config' && this.failuresRemaining > 0) {
+      this.failuresRemaining--;
+      throw new Error('injected transient storage error');
+    }
     return super.get(key);
   }
 }
@@ -222,7 +258,8 @@ function makeApp(overrides = {}) {
           Object.entries(overrides.liveTextByKey).map(([key, text]) => [`live_txt:${key}`, text])
         )
       : {}),
-  });
+    ...(overrides.storageSeed || {}),
+  }, overrides.storageOptions);
   const config = {
     adminToken: 'test-token',
     workerBaseUrl: 'https://box.example',
@@ -256,7 +293,8 @@ async function readSites(response) {
     const sites = await readSites(await app.request('https://box.example/'));
     assert(sites.length >= 2, 'root link should receive enabled startup sites when requireAuth is false');
     const keys = sites.map((site) => site.key);
-    assert(keys.includes('source-client-fallback'), 'root link should include all client-runtime fallback sources');
+    assert(!keys.includes('source-client-fallback'), 'root link must not proactively send unpinned remote type3 fallback sources');
+    assert(keys.includes('source-plugin'), 'root link must keep non-searchable local plugins');
     assert(keys.includes('source-timeout'), 'root link must retain timeout sources as low-priority fallback candidates');
     assert(keys.indexOf('source-excellent') < keys.indexOf('source-good'), 'root link must preserve the quality-pool order');
     assert(keys.indexOf('source-good') < keys.indexOf('source-timeout'), 'healthy sources must rank before timeout fallback sources');
@@ -283,6 +321,489 @@ async function readSites(response) {
       'Render-like root config must finish in at most two KV batches; got ' + renderTracked.storage.batches);
     assert(renderTracked.storage.readKeys.includes('smart_base_url_enabled'),
       'Render-like root config should prefetch the smart base URL switch');
+  }
+
+  {
+    const tracked = makeApp({ storageClass: InstrumentedCachedStorage });
+    const first = await tracked.app.request('https://box.example/');
+    assert(first.status === 200, 'first root config request should return 200');
+    const firstContentLength = Number(first.headers.get('content-length'));
+    const firstBody = await first.text();
+    assert(Number.isInteger(firstContentLength)
+      && firstContentLength === Buffer.byteLength(firstBody, 'utf8'),
+    'root config 200 response must expose its exact UTF-8 byte length; got '
+      + first.headers.get('content-length'));
+    assert(firstContentLength > firstBody.length,
+      'root config content length must count UTF-8 bytes rather than JavaScript characters');
+    assert(first.headers.get('cache-control') === 'public, max-age=30, stale-while-revalidate=60',
+      'root config must expose a short shared cache policy');
+    const firstEtag = first.headers.get('etag');
+    assert(typeof firstEtag === 'string' && /^"[0-9a-f]{32}"$/.test(firstEtag),
+      'root config must expose a stable SHA-256 ETag; got ' + firstEtag);
+    const cached = InstrumentedCachedStorage.last;
+    cached.accessedKeys = [];
+    const second = await tracked.app.request('https://box.example/');
+    assert(second.status === 200 && await second.text() === firstBody,
+      'second root config request must return the same cached response');
+    assert(second.headers.get('etag') === firstEtag,
+      'cached root response must keep the same ETag');
+    const skippedKeys = ['merged_config', 'merged_config_full', 'search_quota', 'blacklist', 'search_quality_pool'];
+    assert(!skippedKeys.some((key) => cached.accessedKeys.includes(key)),
+      'response cache hit must skip root config state reads; accessed=' + cached.accessedKeys.join(','));
+
+    cached.accessedKeys = [];
+    const notModified = await tracked.app.request('https://box.example/', {
+      headers: { 'If-None-Match': firstEtag },
+    });
+    assert(notModified.status === 304, 'conditional root config request must return 304');
+    assert(await notModified.text() === '', '304 root config response must have an empty body');
+    assert(notModified.headers.get('content-length') === null,
+      '304 root config response must not carry a body content length');
+    assert(notModified.headers.get('etag') === firstEtag,
+      '304 root response must keep its ETag');
+    assert(notModified.headers.get('cache-control') === 'public, max-age=30, stale-while-revalidate=60',
+      '304 root response must keep its cache policy');
+    assert(!skippedKeys.some((key) => cached.accessedKeys.includes(key)),
+      '304 response cache hit must skip root config state reads; accessed=' + cached.accessedKeys.join(','));
+
+    const index = await tracked.app.request('https://box.example/index.json');
+    assert(index.status === 200 && await index.text() === firstBody,
+      '/index.json must share the same startup body as /');
+    assert(Number(index.headers.get('content-length')) === Buffer.byteLength(firstBody, 'utf8'),
+      '/index.json must expose the exact UTF-8 byte length of the startup body');
+    assert(index.headers.get('etag') === firstEtag,
+      '/index.json must use the same ETag as the root startup body');
+    assert(index.headers.get('cache-control') === 'public, max-age=30, stale-while-revalidate=60',
+      '/index.json must expose the same short shared cache policy');
+    assert(index.headers.get('content-disposition') === 'attachment; filename="tvbox-config.json"',
+      '/index.json must keep its download header on cached responses');
+    const indexNotModified = await tracked.app.request('https://box.example/index.json', {
+      headers: { 'If-None-Match': 'W/' + firstEtag },
+    });
+    assert(indexNotModified.status === 304,
+      '/index.json must support weak ETag revalidation with 304');
+    assert(await indexNotModified.text() === '',
+      '304 /index.json response must have an empty body');
+    assert(indexNotModified.headers.get('content-length') === null,
+      '304 /index.json response must not carry a body content length');
+    assert(indexNotModified.headers.get('content-disposition') === 'attachment; filename="tvbox-config.json"',
+      '304 /index.json response must keep its download header');
+
+    const full = await tracked.app.request('https://box.example/config-full.json');
+    assert(full.status === 200, 'full config request should return 200');
+    assert(full.headers.get('cache-control') === 'public, max-age=30, stale-while-revalidate=60',
+      'full config must expose a short shared cache policy');
+    const fullEtag = full.headers.get('etag');
+    assert(typeof fullEtag === 'string' && /^"[0-9a-f]{32}"$/.test(fullEtag),
+      'full config must expose a stable SHA-256 ETag; got ' + fullEtag);
+    assert(full.headers.get('content-disposition') === 'attachment; filename="tvbox-config-full.json"',
+      'full config must keep its download header');
+    const fullBody = await full.text();
+    const fullContentLength = Number(full.headers.get('content-length'));
+    assert(Number.isInteger(fullContentLength)
+      && fullContentLength === Buffer.byteLength(fullBody, 'utf8')
+      && fullContentLength > fullBody.length,
+    '/config-full.json must expose its exact UTF-8 byte length; got '
+      + full.headers.get('content-length'));
+    assert(fullBody !== firstBody, 'full config must not collide with the startup response cache');
+    cached.accessedKeys = [];
+    const fullSecond = await tracked.app.request('https://box.example/config-full.json');
+    assert(fullSecond.status === 200 && await fullSecond.text() === fullBody,
+      'second full config request must return the cached full response');
+    assert(!skippedKeys.some((key) => cached.accessedKeys.includes(key)),
+      'full response cache hit must skip config state reads; accessed=' + cached.accessedKeys.join(','));
+    cached.accessedKeys = [];
+    const fullNotModified = await tracked.app.request('https://box.example/config-full.json', {
+      headers: { 'If-None-Match': fullEtag },
+    });
+    assert(fullNotModified.status === 304, 'conditional full config request must return 304');
+    assert(await fullNotModified.text() === '', '304 full config response must have an empty body');
+    assert(fullNotModified.headers.get('content-length') === null,
+      '304 full config response must not carry a body content length');
+    assert(fullNotModified.headers.get('etag') === fullEtag,
+      '304 full config response must keep its ETag');
+    assert(fullNotModified.headers.get('content-disposition') === 'attachment; filename="tvbox-config-full.json"',
+      '304 full config response must keep its download header');
+    assert(!skippedKeys.some((key) => cached.accessedKeys.includes(key)),
+      '304 full response cache hit must skip config state reads; accessed=' + cached.accessedKeys.join(','));
+
+    assert(first.headers.get('content-disposition') === null,
+      'root response must not inherit the attachment header from /index.json');
+  }
+
+  {
+    let now = 1000000;
+    const tracked = makeApp({
+      storageClass: InstrumentedCachedStorage,
+      storageOptions: {
+        responseTtlMs: 1000,
+        responseStaleMs: 5000,
+        now: () => now,
+      },
+    });
+    const cached = InstrumentedCachedStorage.last;
+    const first = await tracked.app.request('https://box.example/');
+    assert(first.status === 200, 'stale cache setup root request must return 200');
+    const firstBody = await first.text();
+    const firstEtag = first.headers.get('etag');
+    assert(JSON.parse(firstBody).sites.some((site) => site.key === 'source-good'),
+      'stale cache setup body must include source-good');
+
+    // 模拟另一个实例直接更新底层 KV；不要走 MemoryCachedStorage.put()，否则
+    // 响应缓存会按设计立即失效，无法验证 stale-while-revalidate 路径。
+    await cached.delegate.put('search_quota', JSON.stringify({ blockedKeys: ['source-good'] }));
+    cached.cache.delete('search_quota');
+    now += 1500;
+    cached.delegate.getDelayMs = 100;
+
+    const [staleA, staleB] = await Promise.all([
+      tracked.app.request('https://box.example/'),
+      tracked.app.request('https://box.example/'),
+    ]);
+    assert(staleA.status === 200 && staleB.status === 200,
+      'expired config responses within the stale window must still return 200');
+    assert(await staleA.text() === firstBody && await staleB.text() === firstBody,
+      'stale config responses must return the previous body immediately');
+    assert(cached.refreshPromises.length === 2,
+      'each stale request must check whether a background refresh is active');
+    assert(cached.refreshPromises[0] === cached.refreshPromises[1],
+      'concurrent stale requests must share one background refresh promise');
+
+    const staleNotModified = await tracked.app.request('https://box.example/', {
+      headers: { 'If-None-Match': firstEtag },
+    });
+    assert(staleNotModified.status === 304 && await staleNotModified.text() === '',
+      'conditional stale response must still return 304 with an empty body');
+    assert(cached.refreshPromises.length === 3
+      && cached.refreshPromises[2] === cached.refreshPromises[0],
+    'a conditional stale request must reuse the in-flight refresh');
+
+    assert(await cached.refreshPromises[0] === true,
+      'background refresh must report success');
+    cached.delegate.getDelayMs = 5;
+    const refreshed = await tracked.app.request('https://box.example/');
+    const refreshedBody = await refreshed.text();
+    const refreshedEtag = refreshed.headers.get('etag');
+    assert(refreshed.status === 200 && !JSON.parse(refreshedBody).sites.some((site) => site.key === 'source-good'),
+      'post-refresh response must use the newly built config body');
+    assert(refreshedEtag && refreshedEtag !== firstEtag,
+      'post-refresh response must expose the new config ETag');
+    assert(cached.refreshPromises.length === 3,
+      'a fresh cached response must not schedule another refresh');
+  }
+
+  {
+    let now = 2000000;
+    const faulty = makeApp({
+      storageClass: FaultyCachedStorage,
+      storageOptions: {
+        responseTtlMs: 1000,
+        responseStaleMs: 5000,
+        now: () => now,
+      },
+    });
+    const cached = FaultyCachedStorage.last;
+    const first = await faulty.app.request('https://box.example/');
+    assert(first.status === 200, 'failed-refresh setup root request must return 200');
+    const firstBody = await first.text();
+
+    await cached.delegate.put('search_quota', JSON.stringify({ blockedKeys: ['source-good'] }));
+    cached.cache.delete('search_quota');
+    cached.cache.delete('merged_config');
+    now += 1500;
+    // 预取阶段会吞掉一次瞬态读错误，正式加载时再失败才会终止后台刷新。
+    cached.failuresRemaining = 2;
+
+    const failedStale = await faulty.app.request('https://box.example/');
+    assert(failedStale.status === 200 && await failedStale.text() === firstBody,
+      'a failed background refresh must still return the previous body');
+    const failedRefresh = cached.lastRefreshPromise;
+    assert(await failedRefresh === false,
+      'a transient background refresh failure must resolve as unsuccessful');
+    assert(cached.refreshPromises.length === 1,
+      'failed refresh must still enter the singleflight path');
+
+    const retryingStale = await faulty.app.request('https://box.example/');
+    assert(retryingStale.status === 200 && await retryingStale.text() === firstBody,
+      'a failed refresh must retain the stale entry for subsequent requests');
+    assert(cached.lastRefreshPromise !== failedRefresh,
+      'a later stale request must retry after the previous refresh failed');
+    assert(await cached.lastRefreshPromise === true,
+      'the retried background refresh must succeed');
+
+    const afterRetry = await faulty.app.request('https://box.example/');
+    const afterRetryBody = await afterRetry.json();
+    assert(afterRetry.status === 200
+      && !afterRetryBody.sites.some((site) => site.key === 'source-good'),
+    'a successful retry must replace the retained stale config');
+  }
+
+  {
+    let now = 3000000;
+    const expired = makeApp({
+      storageClass: InstrumentedCachedStorage,
+      storageOptions: {
+        responseTtlMs: 1000,
+        responseStaleMs: 5000,
+        now: () => now,
+      },
+    });
+    const cached = InstrumentedCachedStorage.last;
+    const first = await expired.app.request('https://box.example/');
+    assert(first.status === 200, 'expired-cache setup root request must return 200');
+    const firstEtag = first.headers.get('etag');
+    await cached.delegate.put('search_quota', JSON.stringify({ blockedKeys: ['source-good'] }));
+    cached.cache.delete('search_quota');
+    now += 6001;
+
+    const afterExpiry = await expired.app.request('https://box.example/', {
+      headers: { 'If-None-Match': firstEtag },
+    });
+    const afterExpiryBody = await afterExpiry.json();
+    assert(afterExpiry.status === 200
+      && !afterExpiryBody.sites.some((site) => site.key === 'source-good'),
+    'responses past the stale window must synchronously rebuild instead of returning old data');
+    assert(afterExpiry.headers.get('etag') !== firstEtag,
+      'synchronous rebuild after stale expiry must expose a new ETag');
+    assert(cached.refreshPromises.length === 0,
+      'expired response cache entries must not use background revalidation');
+  }
+
+  {
+    let now = 4000000;
+    const invalidated = makeApp({
+      storageClass: InstrumentedCachedStorage,
+      storageOptions: {
+        responseTtlMs: 1000,
+        responseStaleMs: 5000,
+        now: () => now,
+      },
+    });
+    const cached = InstrumentedCachedStorage.last;
+    const first = await invalidated.app.request('https://box.example/');
+    assert(first.status === 200, 'write-invalidation setup root request must return 200');
+    now += 1500;
+
+    await cached.put('search_quota', JSON.stringify({ blockedKeys: ['source-good'] }));
+    const afterWrite = await invalidated.app.request('https://box.example/');
+    const afterWriteBody = await afterWrite.json();
+    assert(afterWrite.status === 200
+      && !afterWriteBody.sites.some((site) => site.key === 'source-good'),
+    'a config dependency write during the stale window must invalidate old responses immediately');
+    assert(cached.refreshPromises.length === 0,
+      'a dependency write must not leave a stale background-refresh race');
+  }
+
+  {
+    const tracked = makeApp({ storageClass: InstrumentedCachedStorage });
+    const root = await tracked.app.request('https://box.example/');
+    const authA = await tracked.app.request('https://box.example/auth/code-a/');
+    const authB = await tracked.app.request('https://box.example/auth/code-b/');
+    assert(root.status === 200 && authA.status === 200 && authB.status === 200,
+      'root and auth config paths should all return 200');
+    const rootBody = await root.text();
+    const authABody = await authA.text();
+    const authBBody = await authB.text();
+    assert(authABody !== rootBody && authBBody !== rootBody && authABody !== authBBody,
+      'response cache must isolate root, auth-a and auth-b configurations');
+
+    const invalidation = await tracked.app.request('https://box.example/admin/search-quota', {
+      method: 'PUT',
+      headers: { Authorization: 'Bearer test-token', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ blockedKeys: ['source-good'] }),
+    });
+    assert(invalidation.status === 200, 'admin search quota update should return 200');
+    const cached = InstrumentedCachedStorage.last;
+    cached.accessedKeys = [];
+    const afterUpdate = await tracked.app.request('https://box.example/');
+    assert(afterUpdate.status === 200, 'root config after admin update should return 200');
+    const afterBody = await afterUpdate.json();
+    assert(!afterBody.sites.some((site) => site.key === 'source-good'),
+      'admin writes must invalidate cached config responses');
+    assert(cached.accessedKeys.includes('merged_config'),
+      'cache invalidation must force a fresh config state load');
+  }
+
+  {
+    const tracked = makeApp({ storageClass: InstrumentedCachedStorage });
+    const cached = InstrumentedCachedStorage.last;
+    const first = await tracked.app.request('https://box.example/');
+    assert(first.status === 200, 'initial root response should be cached');
+    const firstEtag = first.headers.get('etag');
+    const firstBody = await first.text();
+
+    // 非配置键写入（日志、JAR 映射、后台状态）不得清空最终配置响应缓存。
+    await cached.put('agg_logs', '[]');
+    await cached.put('jar:response-cache-key', 'https://origin.example/plugin.jar');
+    await cached.put('aggregation_status', JSON.stringify({ state: 'running' }));
+    cached.accessedKeys = [];
+    const afterIndependent = await tracked.app.request('https://box.example/');
+    assert(afterIndependent.status === 200 && await afterIndependent.text() === firstBody,
+      'non-config put() writes must preserve cached root response');
+    assert(afterIndependent.headers.get('etag') === firstEtag,
+      'non-config put() writes must preserve cached root ETag');
+    assert(!cached.accessedKeys.includes('merged_config'),
+      'non-config put() writes must not force config state reload; accessed=' + cached.accessedKeys.join(','));
+
+    // putForced 也遵循同一依赖分类。
+    await cached.putForced('jar_bin:response-cache-key', 'AAAA');
+    cached.accessedKeys = [];
+    const afterForcedIndependent = await tracked.app.request('https://box.example/');
+    assert(afterForcedIndependent.status === 200 && await afterForcedIndependent.text() === firstBody,
+      'non-config putForced() write must preserve cached root response');
+    assert(!cached.accessedKeys.includes('merged_config'),
+      'non-config putForced() write must not force config state reload; accessed=' + cached.accessedKeys.join(','));
+
+    // 配置依赖键必须立即失效缓存并读取新正文。
+    await cached.put('search_quota', JSON.stringify({ blockedKeys: ['source-good'] }));
+    cached.accessedKeys = [];
+    const afterDependency = await tracked.app.request('https://box.example/');
+    assert(afterDependency.status === 200, 'root config after dependency put() should return 200');
+    const afterDependencyBody = await afterDependency.json();
+    assert(!afterDependencyBody.sites.some((site) => site.key === 'source-good'),
+      'dependency put() must invalidate cached config and apply new quota');
+    assert(cached.accessedKeys.includes('merged_config'),
+      'dependency put() must force a fresh config state load');
+
+    // 再次命中缓存后，依赖键的 putForced 同样必须失效。
+    cached.accessedKeys = [];
+    const refreshed = await tracked.app.request('https://box.example/');
+    assert(refreshed.status === 200, 'root config should be cached again after dependency refresh');
+    await cached.putForced('search_quota', JSON.stringify({ blockedKeys: [] }));
+    cached.accessedKeys = [];
+    const afterForcedDependency = await tracked.app.request('https://box.example/');
+    assert(afterForcedDependency.status === 200, 'root config after dependency putForced() should return 200');
+    const afterForcedDependencyText = await afterForcedDependency.text();
+    const afterForcedDependencyBody = JSON.parse(afterForcedDependencyText);
+    const afterForcedDependencyEtag = afterForcedDependency.headers.get('etag');
+    assert(afterForcedDependencyBody.sites.some((site) => site.key === 'source-good'),
+      'dependency putForced() must invalidate cached config and restore blocked source');
+    assert(cached.accessedKeys.includes('merged_config'),
+      'dependency putForced() must force a fresh config state load');
+
+    // 派生直播正文前缀（live_txt:）只触发 stale-while-revalidate，
+    // 下一次请求立即返回旧正文，同时后台刷新。
+    await cached.put('live_txt:response-cache-key', '央视,#genre#\nCCTV-1,http://live.example/1');
+    const refreshCountBeforeLiveText = cached.refreshPromises.length;
+    const afterLiveText = await tracked.app.request('https://box.example/');
+    assert(afterLiveText.status === 200, 'root config after live_txt write should return 200');
+    assert(await afterLiveText.text() === afterForcedDependencyText
+      && afterLiveText.headers.get('etag') === afterForcedDependencyEtag,
+    'live_txt write must still serve the previous body and ETag immediately');
+    assert(cached.refreshPromises.length === refreshCountBeforeLiveText + 1,
+      'live_txt write must schedule a background refresh');
+    assert(await cached.lastRefreshPromise === true,
+      'live_txt background refresh must succeed');
+  }
+
+  {
+    const tracked = makeApp({ storageClass: InstrumentedCachedStorage });
+    const cached = InstrumentedCachedStorage.last;
+    const first = await tracked.app.request('https://box.example/config-full.json');
+    assert(first.status === 200, 'runtime-write cache setup should return 200');
+    const firstBody = await first.text();
+    const firstEtag = first.headers.get('etag');
+
+    const runtimeWrites = [
+      ['channel_quality_snapshot', '{}'],
+      ['channel_speed_map', '{}'],
+      ['channel_merged_tree', '[]'],
+      ['channel_runtime_tree', '[]'],
+      ['channel_candidate_urls', '[]'],
+      ['live_output_fingerprint', 'fingerprint'],
+      ['live_merged_txt', ''],
+      ['live_runtime_txt', ''],
+      ['live_merged_txt_version', ''],
+      ['live_runtime_txt_version', ''],
+      ['live_runtime_empty_at', ''],
+      ['live_proxy_manifest', JSON.stringify({ version: 5, signature: '[]', entries: [] })],
+      ['search_quality_pool', JSON.stringify(qualityPool)],
+      ['search_quality_candidates', JSON.stringify({ updatedAt: new Date().toISOString(), sites: [] })],
+    ];
+    for (const [key, value] of runtimeWrites) await cached.put(key, value);
+    await cached.putForced('live_txt:runtime-cache-key', '央视,#genre#\nCCTV-1,http://live.example/1');
+    assert(cached.refreshPromises.length === 0,
+      'runtime writes must not synchronously clear or refresh cached responses');
+
+    const stale = await tracked.app.request('https://box.example/config-full.json');
+    assert(stale.status === 200, 'runtime writes must keep the config endpoint available');
+    assert(await stale.text() === firstBody && stale.headers.get('etag') === firstEtag,
+      'runtime writes must immediately serve the previous full config body and ETag');
+    assert(cached.refreshPromises.length === 1,
+      'repeated runtime writes must produce one background refresh, not synchronous rebuilds');
+    assert(await cached.lastRefreshPromise === true,
+      'full config background refresh after runtime writes must succeed');
+
+    const refreshed = await tracked.app.request('https://box.example/config-full.json');
+    assert(refreshed.status === 200, 'refreshed full config should return 200');
+    assert(cached.refreshPromises.length === 1,
+      'the fresh full config response must not trigger another refresh');
+  }
+
+  {
+    const tracked = makeApp({ storageClass: InstrumentedCachedStorage });
+    const cached = InstrumentedCachedStorage.last;
+    cached.putCachedResponse('race-key', 'old-body', '"old-etag"');
+    await cached.put('channel_speed_map', '{}');
+
+    let releaseLoader;
+    let markLoaderStarted;
+    const loaderStarted = new Promise((resolve) => { markLoaderStarted = resolve; });
+    const loaderGate = new Promise((resolve) => { releaseLoader = resolve; });
+    const racingRefresh = cached.revalidateCachedResponse('race-key', async () => {
+      markLoaderStarted();
+      await loaderGate;
+      return { body: 'raced-body', etag: '"raced-etag"' };
+    });
+    await loaderStarted;
+
+    await cached.put('channel_quality_snapshot', '{}');
+    releaseLoader();
+    assert(await racingRefresh === false,
+      'a soft invalidation during refresh must discard the outdated background result');
+    const retained = cached.getCachedResponse('race-key');
+    assert(retained && retained.body === 'old-body' && retained.etag === '"old-etag"' && retained.stale,
+      'a discarded refresh must leave the old response available as stale');
+
+    const retry = cached.revalidateCachedResponse('race-key', async () => ({
+      body: 'fresh-body',
+      etag: '"fresh-etag"',
+    }));
+    assert(await retry === true, 'a refresh started after the latest runtime write must succeed');
+    const fresh = cached.getCachedResponse('race-key');
+    assert(fresh && fresh.body === 'fresh-body' && fresh.etag === '"fresh-etag"' && !fresh.stale,
+      'the latest background result must be installed as fresh only when no write raced it');
+
+    for (const key of ['merged_config', 'merged_config_full', 'blacklist', 'search_quota', 'live_distribution']) {
+      cached.putCachedResponse('hard-invalidated', 'old', '"old"');
+      await cached.put(key, key === 'merged_config' || key === 'merged_config_full'
+        ? JSON.stringify(mergedConfig)
+        : '{}');
+      assert(cached.getCachedResponse('hard-invalidated') === null,
+        `management key ${key} must retain immediate hard invalidation`);
+    }
+    cached.putCachedResponse('hard-invalidated', 'old', '"old"');
+    await cached.putForced('search_quota', '{}');
+    assert(cached.getCachedResponse('hard-invalidated') === null,
+      'putForced must keep immediate hard invalidation for management keys');
+  }
+
+  {
+    const faulty = makeApp({ storageClass: FaultyCachedStorage });
+    const cached = FaultyCachedStorage.last;
+    cached.failuresRemaining = 2;
+    const failed = await faulty.app.request('https://box.example/config-full.json');
+    assert(failed.status === 500, 'transient full config failure should return 500');
+    const recovered = await faulty.app.request('https://box.example/config-full.json');
+    assert(recovered.status === 200, '500 responses must not be cached');
+    const denied = makeApp({
+      storageClass: InstrumentedCachedStorage,
+      distribution: { ...distribution, requireAuth: true },
+    });
+    const forbidden = await denied.app.request('https://box.example/auth/not-found/config-full.json');
+    assert(forbidden.status === 403, 'invalid auth code full config should return 403');
+    const forbiddenAgain = await denied.app.request('https://box.example/auth/not-found/config-full.json');
+    assert(forbiddenAgain.status === 403, '403 responses must not be cached as successful configs');
   }
 
   {
@@ -433,7 +954,31 @@ async function readSites(response) {
     const keptType3 = jarOneConfig.sites.filter((site) => site.type === 3);
     assert(keptType3.length === 1, 'JAR=1 must retain exactly one type=3 site');
     assert(keptType3[0].key === 'bulk-source-000', 'JAR=1 must retain the highest-ranked type=3 site');
-    assert(jarOneConfig.spider === 'https://source.example/spider.jar', 'a remaining type=3 site must keep the global spider for client compatibility');
+    assert(!('spider' in jarOneConfig), 'a remaining type=3 site with its own JAR must not inherit the unused global spider');
+
+    const finalizedApp = makeApp({
+      mergedConfig: {
+        spider: 'https://source.example/unused-spider.jar',
+        sites: [
+          { key: 'bare-question', name: 'Bare', type: 1, api: 'https://vod.example/api.php/provide/vod?', searchable: 0 },
+          { key: 'normal-query', name: 'Query', type: 1, api: 'https://vod.example/api?ac=list', searchable: 0 },
+          { key: 'template-url', name: 'Template', type: 0, api: '{{HOST}}/api?', searchable: 0 },
+          { key: 'own-bare-question', name: 'Own JAR', type: 3, api: 'csp_X', jar: 'https://source.example/own.jar', searchable: 0 },
+        ],
+        lives: [],
+      },
+      quota: { startupMode: 'full', leanStartup: false, selectionMode: 'simple', maxSites: -1 },
+    }).app;
+    const finalizedConfig = await readConfig(await finalizedApp.request('https://box.example/'));
+    const finalizedByKey = new Map(finalizedConfig.sites.map((site) => [site.key, site]));
+    assert(finalizedByKey.get('bare-question').api === 'https://vod.example/api.php/provide/vod',
+      'delivered config must strip a bare trailing question mark from type 0/1 APIs');
+    assert(finalizedByKey.get('normal-query').api === 'https://vod.example/api?ac=list',
+      'delivered config must preserve normal query strings');
+    assert(finalizedByKey.get('template-url').api === '{{HOST}}/api?',
+      'delivered config must preserve template URLs');
+    assert(!('spider' in finalizedConfig),
+      'delivered config must remove the global spider when every type=3 site owns its JAR');
   }
 
   {
@@ -823,24 +1368,35 @@ async function readSites(response) {
     const keptRemoteType3 = leanSites
       .filter((site) => site.key.startsWith('lean-type3-'))
       .map((site) => site.key);
-    assert(keptRemoteType3.join(',') === 'lean-type3-05,lean-type3-20,lean-type3-21',
-      'lean startup must keep a small remote type3 budget and prefer jarProbeResult=ok sources; got ' + keptRemoteType3.join(','));
-    assert(!leanKeys.has('lean-type3-00'), 'lean startup must drop unprobed remote type3 sources once the probe-passing budget is full');
-    assert(!leanKeys.has('lean-type3-22'), 'lean startup must cap the remote type3 budget even for jar-probe-passing sources');
+    assert(keptRemoteType3.length === 0,
+      'lean startup must not proactively send unpinned remote type3 sources; got ' + keptRemoteType3.join(','));
+    assert(!leanKeys.has('lean-type3-00') && !leanKeys.has('lean-type3-20') && !leanKeys.has('lean-type3-21'),
+      'lean startup must drop remote type3 sources even when their JAR probe passed');
     assert(leanKeys.has('lean-pinned-type3'), 'lean startup must keep pinned type3 sources');
     assert(!leanKeys.has('lean-nonquick-type3'), 'lean startup must remove unpinned non-quick type3 sources');
     assert(leanKeys.has('lean-local-plugin'), 'lean startup must keep non-searchable local functional plugins');
     assert(!leanKeys.has('lean-remote-plugin'), 'lean startup must remove non-searchable remote JAR plugins');
-    assert(leanSites.filter((site) => site.key.startsWith('lean-json-quick-')).length === 22,
-      'lean startup must keep every non-type3 quick source regardless of the type3 budget');
-    assert(leanSites.filter((site) => site.key.startsWith('lean-json-quick-') && site.quickSearch !== 0).length >= 20,
+    const keptLeanQuick = leanSites
+      .filter((site) => site.key.startsWith('lean-json-quick-'))
+      .map((site) => site.key);
+    assert(keptLeanQuick.length === 20,
+      'lean startup must keep only the top 20 non-type3 quick sources; got ' + keptLeanQuick.length);
+    assert(keptLeanQuick.join(',') === verifiedQuickSites.slice(0, 20).map((site) => site.key).join(','),
+      'lean startup must preserve quality ordering inside the quick-source budget');
+    assert(!leanKeys.has('lean-json-quick-20') && !leanKeys.has('lean-json-quick-21'),
+      'lean startup must remove non-type3 quick sources beyond the startup budget');
+    assert(leanSites.filter((site) => site.key.startsWith('lean-json-quick-') && site.quickSearch !== 0).length === 20,
       'remote type3 plugins must not consume the non-type3 quick-search budget');
     assert(leanSites.some((site) => site.type === 3), 'lean startup must retain type3 sites within policy');
+    const leanFullSites = await readSites(await lean.app.request('https://box.example/config-full.json'));
+    assert(leanFullSites.some((site) => site.key === 'lean-json-quick-20')
+      && leanFullSites.some((site) => site.key === 'lean-json-quick-21'),
+      '/config-full.json must retain ordinary quick sources outside the startup budget');
     const leanAuthSites = await readSites(await lean.app.request('https://box.example/auth/code-a/'));
     assert(!leanAuthSites.some((site) => site.key === 'lean-type3-22'),
       'authenticated root config must apply the same lean type3 trimming');
-    assert(leanAuthSites.some((site) => site.key === 'lean-type3-05'),
-      'authenticated root config must keep jar-probe-passing type3 sources inside the budget');
+    assert(!leanAuthSites.some((site) => site.key === 'lean-type3-05'),
+      'authenticated root config must not proactively send unpinned remote type3 sources');
 
     const snapshotRecovery = makeApp({
       mergedConfig: { sites: [quickType3Sites[0]], spider: leanConfig.spider },
@@ -849,10 +1405,10 @@ async function readSites(response) {
       quota: leanQuota,
     });
     const recoveredSites = await readSites(await snapshotRecovery.app.request('https://box.example/'));
-    assert(recoveredSites.some((site) => site.key === 'lean-type3-05'),
-      'full snapshot may restore eligible sources before startup trimming');
+    assert(!recoveredSites.some((site) => site.key === 'lean-type3-05'),
+      'lean startup must omit unpinned remote type3 sources after snapshot recovery');
     assert(!recoveredSites.some((site) => site.key === 'lean-type3-00'),
-      'lean startup must apply the same remote type3 budget after snapshot recovery');
+      'lean startup must apply the same remote type3 policy after snapshot recovery');
     assert(!recoveredSites.some((site) => site.key === 'lean-type3-33'),
       'full snapshot must not re-expand root config after lean trimming');
     const fullSites = await readSites(await snapshotRecovery.app.request('https://box.example/config-full.json'));
@@ -888,7 +1444,7 @@ async function readSites(response) {
     // remote spider. They must share the small remote-plugin startup budget
     // and must not be mistaken for local inline plugins.
     const sharedSpider = 'https://source.example/shared-spider.jar';
-    const startupQuickLimit = process.env.PORT ? 32 : 20;
+    const startupQuickLimit = 20;
     const sharedQuickSites = Array.from({ length: 5 }, (_, index) => ({
       key: 'shared-quick-' + index,
       name: '共享插件源 ' + index,
@@ -943,7 +1499,7 @@ async function readSites(response) {
           key: site.key,
           name: site.name,
           grade: 'excellent',
-          speedMs: 100 + index,
+          speedMs: 100 + index * 100,
           result: 'ok',
           consecutiveFailures: 0,
           ...(index < 2 ? { jarProbeResult: 'ok' } : {}),
@@ -952,7 +1508,7 @@ async function readSites(response) {
           key: site.key,
           name: site.name,
           grade: 'excellent',
-          speedMs: 200 + index,
+          speedMs: 1000 + index * 100,
           result: 'ok',
           consecutiveFailures: 0,
         })),
@@ -978,21 +1534,28 @@ async function readSites(response) {
     const keptSharedQuick = sharedSites
       .filter((site) => site.key.startsWith('shared-quick-'))
       .map((site) => site.key);
-    assert(keptSharedQuick.join(',') === 'shared-quick-0,shared-quick-1,shared-quick-2',
-      'sites inheriting a remote global spider must share the remote type3 startup budget; got ' + keptSharedQuick.join(','));
+    assert(keptSharedQuick.length === 0,
+      'sites inheriting a remote global spider must not be proactively sent in lean startup; got ' + keptSharedQuick.join(','));
     assert(!sharedKeys.has('shared-nonquick'), 'lean startup must drop unpinned non-quick sites that inherit a remote global spider');
     assert(!sharedKeys.has('shared-plugin'), 'lean startup must drop non-searchable sites that inherit a remote global spider');
     assert(sharedKeys.has('shared-pinned'), 'pinned sites inheriting a remote global spider must be kept');
     const sharedOrdinary = sharedSites.filter((site) => site.key.startsWith('shared-json-quick-'));
-    assert(sharedOrdinary.length === startupQuickLimit + 2, 'ordinary quick-search sources must not be dropped by the remote type3 budget');
+    assert(sharedOrdinary.length === startupQuickLimit,
+      'lean startup must cap ordinary quick-search sources at the shared budget');
     assert(sharedOrdinary.filter((site) => site.quickSearch === 1).length === startupQuickLimit,
       'inherited-spider type3 sources must not consume the ordinary quick-search budget');
+    assert(!sharedKeys.has('shared-json-quick-' + startupQuickLimit)
+      && !sharedKeys.has('shared-json-quick-' + (startupQuickLimit + 1)),
+      'lean startup must omit ordinary quick sources beyond the shared budget; kept '
+        + sharedOrdinary.map((site) => site.key).join(','));
     assert(sharedRoot.spider === sharedSpider,
       'a config with retained inherited-spider type3 sources must keep the global spider');
     const sharedFull = await readConfig(await sharedApp.app.request('https://box.example/config-full.json'));
     assert(sharedFull.sites.some((site) => site.key === 'shared-nonquick')
       && sharedFull.sites.some((site) => site.key === 'shared-plugin'),
       '/config-full.json must still expose the complete inherited-spider source set');
+    assert(sharedFull.sites.some((site) => site.key === 'shared-json-quick-' + startupQuickLimit),
+      '/config-full.json must still expose ordinary quick sources beyond the startup budget');
   }
 
   {
@@ -1019,7 +1582,11 @@ async function readSites(response) {
     const sites = await readSites(await app.request('https://box.example/auth/expired-pool/'));
     const searchable = sites.filter((site) => site.searchable === 1);
     assert(searchable.length >= 3, 'expired quality pool must keep the complete deduplicated searchable fallback');
-    assert(searchable.some((site) => site.type === 3), 'expired quality pool fallback must retain client-executed JAR sources');
+    assert(!searchable.some((site) => site.key === 'source-client-fallback'),
+      'lean startup must omit remote type3 fallback while the expired quality pool recovers');
+    const fullSites = await readSites(await app.request('https://box.example/auth/expired-pool/config-full.json'));
+    assert(fullSites.some((site) => site.key === 'source-client-fallback'),
+      'expired quality pool fallback must retain client-executed JAR sources in the full config');
   }
 
   {
@@ -1389,6 +1956,27 @@ async function readSites(response) {
     await new Promise((resolve) => setImmediate(resolve));
     assert(cfRebuildReasons.length === 1 && cfRebuildReasons[0] === 'live-request-recovery',
       'CF cold /live must schedule one deduplicated background rebuild');
+
+    const renderRebuildReasons = [];
+    const renderColdLive = makeApp({
+      mergedConfig: { sites: mergedConfig.sites, lives: [] },
+      liveMergeMode: 'merged',
+      config: { workerBaseUrl: '', localBaseUrl: 'https://render.example' },
+      deps: {
+        triggerLiveRebuild: async (reason) => {
+          renderRebuildReasons.push(reason);
+          return { ok: true };
+        },
+      },
+    });
+    const renderColdResponse = await renderColdLive.app.request('https://render.example/live');
+    assert(renderColdResponse.status === 200 && await renderColdResponse.text() === '',
+      'Render cold /live must return immediately with an empty body while rebuilding');
+    assert(renderColdResponse.headers.get('x-live-source-state') === 'rebuilding',
+      'Render cold /live must report rebuilding while background work runs');
+    await new Promise((resolve) => setImmediate(resolve));
+    assert(renderRebuildReasons.length === 1 && renderRebuildReasons[0] === 'live-request-recovery',
+      'Render cold /live must schedule its background rebuild');
   }
 
   {
@@ -1467,7 +2055,11 @@ async function readSites(response) {
 
     const b = await readSites(await app.request('https://box.example/auth/code-b/'));
     assert(b.some((site) => site.key === 'source-plugin'), 'code-b should retain non-searchable type 3 plugins');
-    assert(b.some((site) => site.key === 'source-client-fallback'), 'code-b should retain searchable client-runtime sources');
+    assert(!b.some((site) => site.key === 'source-client-fallback'),
+      'code-b lean startup should omit unpinned remote type3 sources');
+    const bFull = await readSites(await app.request('https://box.example/auth/code-b/config-full.json'));
+    assert(bFull.some((site) => site.key === 'source-client-fallback'),
+      'code-b full config should retain searchable client-runtime sources');
   }
 
   {
@@ -1528,13 +2120,12 @@ async function readSites(response) {
     const allDefaultFallbacks = defaultSites.filter((site) => site.key === 'source-client-fallback' || site.key.startsWith('source-extra-fallback-'));
     const fullConfigSites = await readSites(await defaultApp.request('https://box.example/config-full.json'));
     const fullConfigFallbacks = fullConfigSites.filter((site) => site.key === 'source-client-fallback' || site.key.startsWith('source-extra-fallback-'));
-    assert(allDefaultFallbacks.length === 3,
-      'default root must apply the remote type3 startup budget to JAR sources inheriting the global spider: ' + allDefaultFallbacks.map((site) => site.key).join(','));
+    assert(allDefaultFallbacks.length === 0,
+      'default root must not proactively send unpinned remote type3 sources: ' + allDefaultFallbacks.map((site) => site.key).join(','));
     assert(fullConfigFallbacks.length === 7,
       '/config-full.json must retain every untestable searchable JAR without an implicit cap: ' + fullConfigFallbacks.map((site) => site.key).join(','));
-    assert(defaultSites.findIndex((site) => site.key === 'source-excellent')
-      < defaultSites.findIndex((site) => site.key === defaultFallbacks[0].key),
-    'server-verified sources must precede client-runtime fallbacks');
+    assert(defaultSites.some((site) => site.key === 'source-excellent'),
+      'default root must still serve server-verified search sources');
 
     const explicitZero = {
       requireAuth: false,
@@ -1602,7 +2193,10 @@ async function readSites(response) {
     const { app } = makeApp({ distribution: searchModeDistribution });
     const searchable = await readSites(await app.request('https://box.example/auth/search-only/'));
     const keys = searchable.map((site) => site.key).sort().join(',');
-    assert(keys === 'source-client-fallback,source-custom-type,source-excellent,source-good,source-timeout,source-xml-good', 'search mode should include every eligible searchable site, including recoverable timeout fallbacks; got ' + keys);
+    assert(keys === 'source-custom-type,source-excellent,source-good,source-timeout,source-xml-good', 'lean search mode should include every eligible ordinary searchable site, including recoverable timeout fallbacks, while omitting remote type3 sources; got ' + keys);
+    const searchableFull = await readSites(await app.request('https://box.example/auth/search-only/config-full.json'));
+    assert(searchableFull.some((site) => site.key === 'source-client-fallback'),
+      'full search mode must retain searchable client-runtime sources');
   }
 
   {
@@ -2315,6 +2909,122 @@ async function readSites(response) {
     }, gradeAll);
     assert(bucketed.map((site) => site.key).join(',') === 'bucket-dup-a,bucket-xml-next',
       'semantic dedupe must run before bucket caps so a duplicate cannot displace the next unique source');
+  }
+
+  {
+    // ── JAR 代理：坏缓存拦截、校验头、失败退避与缓存命中 ──
+    const originalFetch = global.fetch;
+    const originalCaches = globalThis.caches;
+    const emptyZip = new Uint8Array(22);
+    emptyZip.set([0x50, 0x4b, 0x05, 0x06]);
+    const unique = () => crypto.randomBytes(8).toString('hex');
+
+    const cacheStore = new Map();
+    const mockCache = {
+      async match(request) {
+        const hit = cacheStore.get(request.url);
+        return hit ? hit.clone() : undefined;
+      },
+      async put(request, response) {
+        cacheStore.set(request.url, response.clone());
+      },
+      async delete(request) {
+        return cacheStore.delete(request.url);
+      },
+    };
+    globalThis.caches = { default: mockCache };
+
+    const cfBadKey = 'cfbad' + unique();
+    const cfGoodKey = 'cfgood' + unique();
+    const cfBadUrl = 'https://origin.example/' + cfBadKey + '.jar';
+    const cfGoodUrl = 'https://origin.example/' + cfGoodKey + '.jar';
+    let cfFetches = 0;
+    global.fetch = async (url) => {
+      cfFetches++;
+      if (String(url) === cfGoodUrl) return new Response(emptyZip, { status: 200 });
+      return new Response('not-a-zip', { status: 200 });
+    };
+    try {
+      const cf = makeApp({
+        storageSeed: {
+          ['jar:' + cfBadKey]: cfBadUrl,
+          ['jar:' + cfGoodKey]: cfGoodUrl,
+        },
+      });
+      cacheStore.set(
+        'https://box.example/jar/' + cfBadKey,
+        new Response('legacy-bad', { status: 200 }),
+      );
+      const firstBad = await cf.app.request('https://box.example/jar/' + cfBadKey);
+      assert(firstBad.status === 502, 'CF bad legacy cache should return 502, got ' + firstBad.status);
+      assert(!cacheStore.has('https://box.example/jar/' + cfBadKey), 'CF bad legacy cache should be deleted');
+      const firstRetryAfter = Number(firstBad.headers.get('retry-after'));
+      assert(firstRetryAfter > 0 && firstRetryAfter <= 60, 'CF JAR failure should expose Retry-After');
+      assert(cfFetches === 1, 'CF bad legacy cache should fall through to origin once');
+
+      const secondBad = await cf.app.request('https://box.example/jar/' + cfBadKey);
+      assert(secondBad.status === 502, 'CF repeated failed JAR should stay 502');
+      assert(cfFetches === 1, 'CF failure backoff must not refetch origin');
+      assert(Number(secondBad.headers.get('retry-after')) > 0, 'CF backoff response should keep Retry-After');
+
+      const goodFirst = await cf.app.request('https://box.example/jar/' + cfGoodKey);
+      assert(goodFirst.status === 200, 'CF valid JAR should return 200');
+      assert(goodFirst.headers.get('x-tvbox-jar-validated') === '1', 'CF valid JAR should carry validation header');
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      const goodSecond = await cf.app.request('https://box.example/jar/' + cfGoodKey);
+      assert(goodSecond.status === 200 && goodSecond.headers.get('x-tvbox-jar-validated') === '1',
+        'CF validated cache hit should keep validation header');
+      assert(cfFetches === 2, 'CF validated cache hit must not refetch origin');
+    } finally {
+      global.fetch = originalFetch;
+      if (originalCaches === undefined) delete globalThis.caches;
+      else globalThis.caches = originalCaches;
+    }
+
+    const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tvbox-jar-test-'));
+    const originalDataDir = process.env.DATA_DIR;
+    process.env.DATA_DIR = dataDir;
+    const nodeBadKey = 'nodebad' + unique();
+    const nodeGoodKey = 'nodegood' + unique();
+    const nodeGoodUrl = 'https://origin.example/' + nodeGoodKey + '.jar';
+    let nodeFetches = 0;
+    global.fetch = async (url) => {
+      nodeFetches++;
+      if (String(url) === nodeGoodUrl) return new Response(emptyZip, { status: 200 });
+      return new Response('not-a-zip', { status: 200 });
+    };
+    try {
+      const node = makeApp({
+        config: { workerBaseUrl: '', localBaseUrl: 'https://render.example' },
+        storageSeed: {
+          ['jar:' + nodeBadKey]: 'https://origin.example/' + nodeBadKey + '.jar',
+          ['jar:' + nodeGoodKey]: nodeGoodUrl,
+        },
+      });
+      const badFirst = await node.app.request('https://render.example/jar/' + nodeBadKey);
+      assert(badFirst.status === 502, 'Node invalid origin JAR should return 502, got ' + badFirst.status);
+      assert(!fs.existsSync(path.join(dataDir, 'jars', nodeBadKey + '.jar')),
+        'Node invalid origin JAR must not be written to cache');
+      assert(nodeFetches === 1, 'Node invalid JAR should fetch origin once');
+
+      const badSecond = await node.app.request('https://render.example/jar/' + nodeBadKey);
+      assert(badSecond.status === 502 && Number(badSecond.headers.get('retry-after')) > 0,
+        'Node repeated JAR failure should return backoff response');
+      assert(nodeFetches === 1, 'Node failure backoff must not refetch origin');
+
+      const goodFirst = await node.app.request('https://render.example/jar/' + nodeGoodKey);
+      assert(goodFirst.status === 200 && goodFirst.headers.get('x-tvbox-jar-validated') === '1',
+        'Node valid JAR should return 200 with validation header');
+      assert(fs.existsSync(path.join(dataDir, 'jars', nodeGoodKey + '.jar')),
+        'Node valid JAR should be written to cache');
+      const goodSecond = await node.app.request('https://render.example/jar/' + nodeGoodKey);
+      assert(goodSecond.status === 200 && nodeFetches === 2, 'Node valid JAR cache hit must not refetch origin');
+    } finally {
+      global.fetch = originalFetch;
+      if (originalDataDir === undefined) delete process.env.DATA_DIR;
+      else process.env.DATA_DIR = originalDataDir;
+      fs.rmSync(dataDir, { recursive: true, force: true });
+    }
   }
 
   console.log('regression: route auth and source distribution checks passed');

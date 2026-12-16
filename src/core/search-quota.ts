@@ -35,10 +35,6 @@ export function searchSourceCategoryOrder(category: SearchSourceCategory): numbe
   return index < 0 ? SEARCH_SOURCE_CATEGORIES.length : index;
 }
 
-function isNodeRuntime(): boolean {
-  return typeof process !== 'undefined' && !!process.env.PORT;
-}
-
 function defaultSearchLimit(): number {
   // 全局可搜索源上限已退役。候选源是否下发及其数量由鉴权码策略决定。
   // 该字段仅为兼容旧 KV 保留，始终归零且不参与裁剪。
@@ -46,27 +42,27 @@ function defaultSearchLimit(): number {
 }
 
 function defaultQuickSearchLimit(): number {
-  // 快速搜索只保留少量健康度最高的源，减少影视仓/TVBox 启动与首屏等待。
-  return isNodeRuntime() ? 32 : 20;
+  // CF 与 Render 使用相同的启动/快速搜索预算，避免部署环境不同导致客户端等待差异。
+  return 20;
 }
 
 function defaultStartupQuickSearchLimit(): number {
-  // 根配置保留全部通过健康/速度筛选的快速源；Render 资源更充足，可多保留一些；CF 保持较小上限。
-  return isNodeRuntime() ? 32 : 20;
+  // 根配置只保留质量靠前的少量快速源，完整集合仍由 /config-full.json 提供。
+  return 20;
 }
 
 function defaultParseLimit(): number {
   // 客户端启动时会逐个初始化解析器；只保留响应最快的健康项。
   // 启动阶段每个解析器都可能串行等待，10 个会直接放大成十几秒。
-  return isNodeRuntime() ? 3 : 3;
+  return 3;
 }
 
 /**
  * 轻量启动根配置中保留的远程 JAR/扩展 type=3 可搜索源数量上限。
  * 这些源会在 TVBox 启动阶段触发远程插件下载/初始化，是启动慢的主要来源。
- * 置顶源不占用该预算；预算内优先保留 JAR 元数据预检通过的源。
+ * 默认不主动下发；置顶源不受该预算限制，完整集合仍由 /config-full.json 提供。
  */
-export const DEFAULT_STARTUP_REMOTE_TYPE3_LIMIT = 3;
+export const DEFAULT_STARTUP_REMOTE_TYPE3_LIMIT = 0;
 
 function createDefaultSearchQuota(): SearchQuotaConfig {
   return {

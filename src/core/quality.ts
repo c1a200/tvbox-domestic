@@ -515,12 +515,16 @@ function normalizeSnapshot(raw: unknown): SearchQualitySnapshot | null {
       ? entry.jarProbeResult
       : undefined;
     const jarHttpStatus = typeof entry.jarHttpStatus === 'number' ? entry.jarHttpStatus : undefined;
+    const jarMd5Verified = typeof entry.jarMd5Verified === 'boolean' ? entry.jarMd5Verified : undefined;
+    const jarZipValid = typeof entry.jarZipValid === 'boolean' ? entry.jarZipValid : undefined;
     const hardJarFailure = !!jarProbeResult && isHardJarProbeFailure({
       key: entry.key || '',
       siteKey: entry.key || '',
       result: jarProbeResult,
       speedMs: typeof entry.jarSpeedMs === 'number' ? entry.jarSpeedMs : null,
       httpStatus: jarHttpStatus,
+      md5Verified: jarMd5Verified,
+      zipValid: jarZipValid,
     });
     const invalidFailure = failureKind === 'invalid'
       || httpStatus === 404
@@ -802,12 +806,14 @@ export async function runQualityGrading(
 }
 
 export function isHardJarProbeFailure(probe: JarProbeResult): boolean {
-  // 客户端运行时才会真正执行 type=3 扩展。Render 侧遇到超时、5xx、
-  // 非 ZIP 响应或 MD5 不一致，只能说明本次预检无法证明质量；尤其是
-  // 聚合源常用图片/占位地址填充 jar 字段，不能据此把整类源误判为不可用。
-  // 401/403 也可能只是鉴权头或地区策略变化；只有 404/410 能确认资源失效。
-  return typeof probe.httpStatus === 'number'
+  // 404/410 是明确的资源失效。完整 ZIP 与声明的 MD5 不一致时，文件本身
+  // 有效但版本已损坏或错配，客户端加载必然失败，也要阻止继续下发。
+  // 超时、401/403、5xx、普通网络错误以及图片/占位元数据仍只能软降级，
+  // 避免把鉴权差异或临时上游故障误判成永久失效。
+  const explicitlyMissing = typeof probe.httpStatus === 'number'
     && [404, 410].includes(probe.httpStatus);
+  const corruptedArchive = probe.zipValid === true && probe.md5Verified === false;
+  return explicitlyMissing || corruptedArchive;
 }
 
 function buildQualityEntries(

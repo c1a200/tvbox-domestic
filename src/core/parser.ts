@@ -57,7 +57,7 @@ function normalizeSites(
 
       // type 0/1: 规范化 api URL
       if (site.type === 0 || site.type === 1) {
-        normalized.api = resolveUrl(site.api, sourceUrl);
+        normalized.api = normalizeApiUrl(site.api, sourceUrl);
       }
 
       // type 3: api 是 URL（非 csp_/py_/js_ 类名）时也做 resolve
@@ -151,6 +151,16 @@ function resolveUrl(url: string, baseUrl: string): string {
   } catch {
     return url;
   }
+}
+
+/**
+ * 标准接口地址只清理末尾没有参数的裸 `?`。正常 query、尾斜杠以及
+ * 含模板占位符的地址必须保持原样，避免改变上游接口语义。
+ */
+function normalizeApiUrl(url: string, baseUrl: string): string {
+  const resolved = resolveUrl(url, baseUrl);
+  if (!resolved || (resolved.includes('{{') && resolved.includes('}}'))) return resolved;
+  return /^https?:\/\/[^?#]+\?$/i.test(resolved) ? resolved.slice(0, -1) : resolved;
 }
 
 /**
