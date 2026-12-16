@@ -2,6 +2,8 @@
 
 import { createApp } from './routes';
 import { KVStorage } from './storage/kv';
+import { MemoryCachedStorage, type StorageCache } from './storage/cached';
+import type { Storage } from './storage/interface';
 import { runAggregation } from './aggregator';
 import { probeLiveUrlsBounded } from './core/channel-probe';
 import { livePrepareStateMatchesInputs, loadLivePrepareState, runLivePrepareChunk } from './core/live-prepare';
@@ -34,6 +36,34 @@ interface CfEnv {
   SPEED_TEST_BUDGET_MS?: string;
   WORKER_BASE_URL?: string;
   QUALITY_TIMEZONE?: string;
+}
+
+let liveRebuildInFlight: Promise<void> | null = null;
+const sharedStorageCache: StorageCache = new Map();
+
+function createCachedStorage(env: CfEnv): MemoryCachedStorage {
+  // Cloudflare 会在同一 isolate 内复用模块，共享短缓存可让后续请求直接命中
+  // 刚读取的配置与分发策略，避免每次都等待多轮 KV 往返。
+  return new MemoryCachedStorage(
+    new KVStorage(env.TVBOX_KV),
+    15000,
+    sharedStorageCache,
+  );
+}
+
+function triggerLiveRebuildDeduped(storage: Storage, reason = 'request-recovery'): Promise<void> {
+  if (!liveRebuildInFlight) {
+    liveRebuildInFlight = rebuildLiveOutput(storage, { reason })
+      .then(() => undefined)
+      .catch((error: unknown) => {
+        console.warn('[live] Background rebuild failed:', error instanceof Error ? error.message : String(error));
+        throw error;
+      })
+      .finally(() => {
+        liveRebuildInFlight = null;
+      });
+  }
+  return liveRebuildInFlight;
 }
 
 function buildConfig(env: CfEnv): AppConfig {
@@ -92,11 +122,11 @@ function cronTimeMinutes(value: string): number {
 const liveAggregationStatus = new Map<string, AggregationTriggerResult>();
 const AGGREGATION_STALE_MS = 20 * 60 * 1000;
 
-function aggregationStatusKey(storage: KVStorage): string {
+function aggregationStatusKey(storage: Storage): string {
   return KV_AGGREGATION_STATUS;
 }
 
-async function writeAggregationStatus(storage: KVStorage, status: AggregationStatusResult): Promise<void> {
+async function writeAggregationStatus(storage: Storage, status: AggregationStatusResult): Promise<void> {
   liveAggregationStatus.set(aggregationStatusKey(storage), status);
   try {
     await storage.put(aggregationStatusKey(storage), JSON.stringify(status));
@@ -106,7 +136,7 @@ async function writeAggregationStatus(storage: KVStorage, status: AggregationSta
   }
 }
 
-async function readAggregationStatus(storage: KVStorage): Promise<AggregationStatusResult> {
+async function readAggregationStatus(storage: Storage): Promise<AggregationStatusResult> {
   const inMemory = liveAggregationStatus.get(aggregationStatusKey(storage));
   if (inMemory) {
     const startedAt = inMemory.startedAt ? Date.parse(inMemory.startedAt) : Number.NaN;
@@ -150,7 +180,7 @@ async function readAggregationStatus(storage: KVStorage): Promise<AggregationSta
 }
 
 async function runAggregationTracked(
-  storage: KVStorage,
+  storage: Storage,
   config: AppConfig,
   ctx: ExecutionContext,
   onStart?: (result: AggregationTriggerResult) => void,
@@ -239,7 +269,7 @@ async function runAggregationTracked(
 }
 
 /** CF 单次执行一个分片；到期时自动开始新的一轮，running 时继续游标。 */
-async function runQualityChunkWithStatus(storage: KVStorage, requestedMode?: SearchQualityRunMode, timezone = 'Asia/Shanghai'): Promise<void> {
+async function runQualityChunkWithStatus(storage: Storage, requestedMode?: SearchQualityRunMode, timezone = 'Asia/Shanghai'): Promise<void> {
   let status = await loadQualityStatus(storage);
   const dueMode = await resolveQualityRunMode(storage, new Date(), timezone);
   const storedSites = await loadQualityCandidates(storage);
@@ -283,7 +313,7 @@ async function runQualityChunkWithStatus(storage: KVStorage, requestedMode?: Sea
 }
 export default {
   async fetch(request: Request, env: CfEnv, ctx: ExecutionContext): Promise<Response> {
-    const storage = new KVStorage(env.TVBOX_KV);
+    const storage = createCachedStorage(env);
     const config = buildConfig(env);
 
     const app = createApp({
@@ -318,6 +348,7 @@ export default {
         deferRebuild: options?.deferRebuild === true,
         rebuildOnly: options?.rebuildOnly === true,
       }),
+      triggerLiveRebuild: (reason) => triggerLiveRebuildDeduped(storage, reason),
       triggerQuality: (mode) => runQualityChunkWithStatus(storage, mode, config.qualityTimezone),
       isSyncing: () => liveAggregationStatus.get(aggregationStatusKey(storage))?.running === true,
       aggregationStatus: () => readAggregationStatus(storage),
@@ -327,7 +358,7 @@ export default {
   },
 
   async scheduled(_event: ScheduledEvent, env: CfEnv, ctx: ExecutionContext): Promise<void> {
-    const storage = new KVStorage(env.TVBOX_KV);
+    const storage = createCachedStorage(env);
     const config = buildConfig(env);
 
     // 聚合优先：先判断聚合是否到期，避免质量分片长期占用 cron 而饿死聚合。
@@ -414,8 +445,13 @@ export default {
             batchSize: 8,
             timeoutMs: 6000,
             concurrency: 3,
+            deferRebuild: true,
           });
           console.log("[scheduled] Live prepare chunk done: " + prepareResult.state.cursor + "/" + prepareResult.state.total);
+          if (prepareResult.state.complete) {
+            const rebuilt = await runLivePrepareChunk(storage, { rebuildOnly: true });
+            console.log("[scheduled] Live output rebuilt: " + rebuilt.runtimeGroups.length + " groups");
+          }
           // prepare 与本轮小批探测叠加，不再直接 return，避免长期只有下载没有迭代验证。
           await probeLiveUrlsBounded(storage, {
             maxUrls: 16,

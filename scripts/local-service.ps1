@@ -31,6 +31,16 @@ function Get-ConfiguredPort {
   return $port
 }
 
+function Clear-ProxyEnvironment {
+  # Keep upstream fetches direct; do not inherit a system or Node proxy.
+  foreach ($name in @(
+    'HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'http_proxy', 'https_proxy', 'all_proxy',
+    'NODE_USE_ENV_PROXY', 'GLOBAL_AGENT_HTTP_PROXY', 'GLOBAL_AGENT_HTTPS_PROXY'
+  )) {
+    Remove-Item -Path "Env:$name" -ErrorAction SilentlyContinue
+  }
+}
+
 function Get-NodeExecutable {
   if ($env:TVBOX_NODE_EXE -and (Test-Path -LiteralPath $env:TVBOX_NODE_EXE)) {
     return $env:TVBOX_NODE_EXE
@@ -119,6 +129,7 @@ function Start-LocalService {
     throw "Port $port is already in use by PID $($listener.OwningProcess)."
   }
 
+  Clear-ProxyEnvironment
   $node = Get-NodeExecutable
   $process = Start-Process `
     -FilePath $node `

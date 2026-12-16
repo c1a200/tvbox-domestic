@@ -19,6 +19,16 @@ buildSync({
 
 const { createApp } = require(path.join(outDir, 'routes.cjs'));
 
+buildSync({
+  entryPoints: [path.join(root, 'src/core/search-quota.ts')],
+  bundle: true,
+  platform: 'node',
+  target: 'node18',
+  format: 'cjs',
+  outfile: path.join(outDir, 'search-quota.cjs'),
+});
+const { deduplicateSemanticSites, selectSiteDistribution } = require(path.join(outDir, 'search-quota.cjs'));
+
 class MemoryStorage {
   constructor(seed = {}) {
     this.data = new Map(Object.entries(seed));
@@ -28,6 +38,25 @@ class MemoryStorage {
   }
   async put(key, value) {
     this.data.set(key, String(value));
+  }
+}
+
+class TrackingBatchStorage extends MemoryStorage {
+  constructor(seed = {}) {
+    super(seed);
+    this.pending = 0;
+    this.batches = 0;
+    this.maxPending = 0;
+    this.readKeys = [];
+  }
+  async get(key) {
+    if (this.pending === 0) this.batches++;
+    this.pending++;
+    this.maxPending = Math.max(this.maxPending, this.pending);
+    this.readKeys.push(key);
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    this.pending--;
+    return super.get(key);
   }
 }
 
@@ -79,6 +108,7 @@ const mergedConfig = {
       type: 3,
       api: 'csp_Plugin',
       searchable: 0,
+      jar: 'local-plugin.jar',
       ext: '{"site":"https://source.example/site"}',
     },
     {
@@ -173,7 +203,8 @@ const distribution = {
 };
 
 function makeApp(overrides = {}) {
-  const storage = new MemoryStorage({
+  const StorageClass = overrides.storageClass || MemoryStorage;
+  const storage = new StorageClass({
     merged_config: JSON.stringify(overrides.mergedConfig || mergedConfig),
     merged_config_full: JSON.stringify(overrides.mergedConfigFull || overrides.mergedConfig || mergedConfig),
     search_quality_pool: JSON.stringify(overrides.qualityPool === undefined ? qualityPool : overrides.qualityPool),
@@ -202,6 +233,7 @@ function makeApp(overrides = {}) {
     storage,
     config,
     triggerRefresh: async () => ({ started: true, running: false, completed: true }),
+    ...(overrides.deps || {}),
   });
   return { app, storage };
 }
@@ -228,6 +260,78 @@ async function readSites(response) {
     assert(keys.includes('source-timeout'), 'root link must retain timeout sources as low-priority fallback candidates');
     assert(keys.indexOf('source-excellent') < keys.indexOf('source-good'), 'root link must preserve the quality-pool order');
     assert(keys.indexOf('source-good') < keys.indexOf('source-timeout'), 'healthy sources must rank before timeout fallback sources');
+  }
+
+  {
+    const tracked = makeApp({ storageClass: TrackingBatchStorage });
+    const response = await tracked.app.request('https://box.example/');
+    assert(response.status === 200, 'tracked root config should return 200');
+    assert(tracked.storage.batches <= 2,
+      'root config cold path must finish in at most two KV batches; got ' + tracked.storage.batches);
+    assert(tracked.storage.maxPending >= 8,
+      'root config cold path must prefetch independent KV reads concurrently; maxPending=' + tracked.storage.maxPending);
+    assert(!tracked.storage.readKeys.includes('smart_base_url_enabled'),
+      'configured workerBaseUrl must not read smart base URL KV');
+
+    const renderTracked = makeApp({
+      storageClass: TrackingBatchStorage,
+      config: { workerBaseUrl: '', localBaseUrl: 'https://render.example' },
+    });
+    const renderResponse = await renderTracked.app.request('https://render.example/');
+    assert(renderResponse.status === 200, 'tracked Render-like root config should return 200');
+    assert(renderTracked.storage.batches <= 2,
+      'Render-like root config must finish in at most two KV batches; got ' + renderTracked.storage.batches);
+    assert(renderTracked.storage.readKeys.includes('smart_base_url_enabled'),
+      'Render-like root config should prefetch the smart base URL switch');
+  }
+
+  {
+    const tracked = makeApp({ storageClass: TrackingBatchStorage });
+    const response = await tracked.app.request('https://box.example/config-full.json');
+    assert(response.status === 200, 'tracked full config should return 200');
+    assert(tracked.storage.batches <= 2,
+      'full config cold path must finish in at most two KV batches; got ' + tracked.storage.batches);
+    assert(tracked.storage.maxPending >= 8,
+      'full config cold path must prefetch independent KV reads concurrently; maxPending=' + tracked.storage.maxPending);
+    assert(!tracked.storage.readKeys.includes('search_quality_candidates'),
+      'full config must not read the internal quality-candidate snapshot');
+
+    const unauthorized = makeApp({
+      storageClass: TrackingBatchStorage,
+      distribution: { ...distribution, requireAuth: true },
+    });
+    const denied = await unauthorized.app.request('https://box.example/config-full.json');
+    assert(denied.status === 401, 'full config must require auth before reading config bodies');
+    assert(unauthorized.storage.batches === 1,
+      'denied full config should only read client auth context; got ' + unauthorized.storage.batches + ' batches');
+    assert(!unauthorized.storage.readKeys.includes('merged_config')
+      && !unauthorized.storage.readKeys.includes('merged_config_full'),
+    'denied full config must not read merged config bodies');
+  }
+
+  {
+    const tracked = makeApp({ storageClass: TrackingBatchStorage });
+    tracked.storage.data.set('last_update', '2026-12-15T01:02:03.000Z');
+    tracked.storage.data.set('last_update_error', 'temporary upstream failure');
+    tracked.storage.data.set('manual_sources', JSON.stringify([{ key: 'manual-a' }, { key: 'manual-b' }]));
+    tracked.storage.data.set('maccms_sources', JSON.stringify([{ key: 'mac-a' }]));
+    tracked.storage.data.set('live_sources', JSON.stringify([]));
+    tracked.storage.data.set('dirty_marker', '1');
+
+    const response = await tracked.app.request('https://box.example/status-data');
+    assert(response.status === 200, 'status-data should return 200');
+    assert(tracked.storage.batches === 1,
+      'status-data cold path must finish in one KV batch; got ' + tracked.storage.batches);
+    assert(tracked.storage.maxPending >= 7,
+      'status-data must read all independent status keys concurrently; maxPending=' + tracked.storage.maxPending);
+    const body = await response.json();
+    assert(body.lastUpdate === '2026-12-15T01:02:03.000Z', 'status-data must preserve lastUpdate');
+    assert(body.lastUpdateError === 'temporary upstream failure', 'status-data must preserve lastUpdateError');
+    assert(body.sourceCount === 2 && body.macCMSCount === 1 && body.liveSourceCount === 0,
+      'status-data must preserve source counts');
+    assert(body.sites === mergedConfig.sites.length && body.lives === mergedConfig.lives.length,
+      'status-data must preserve merged config counts');
+    assert(body.dirty === true, 'status-data must preserve dirty marker state');
   }
 
   {
@@ -618,6 +722,280 @@ async function readSites(response) {
   }
 
   {
+    const quickType3Sites = Array.from({ length: 34 }, (_, index) => ({
+      key: 'lean-type3-' + String(index).padStart(2, '0'),
+      name: '轻量插件源 ' + index,
+      type: 3,
+      api: 'csp_Lean' + index,
+      searchable: 1,
+      quickSearch: 1,
+      jar: 'https://source.example/lean-' + index + '.jar',
+    }));
+    const verifiedQuickSites = Array.from({ length: 22 }, (_, index) => ({
+      key: 'lean-json-quick-' + String(index).padStart(2, '0'),
+      name: '已验证普通源 ' + index,
+      type: 1,
+      api: 'https://source.example/lean-json/' + index,
+      searchable: 1,
+      quickSearch: 1,
+    }));
+    const jarProbeOkIndexes = new Set([5, 20, 21, 22]);
+    const leanConfig = {
+      sites: [
+        ...verifiedQuickSites,
+        ...quickType3Sites,
+        {
+          key: 'lean-pinned-type3',
+          name: '置顶插件源',
+          type: 3,
+          api: 'csp_Pinned',
+          searchable: 1,
+          quickSearch: 0,
+          jar: 'https://source.example/pinned.jar',
+        },
+        {
+          key: 'lean-nonquick-type3',
+          name: '非快速插件源',
+          type: 3,
+          api: 'csp_NonQuick',
+          searchable: 1,
+          quickSearch: 0,
+          jar: 'https://source.example/nonquick.jar',
+        },
+        {
+          key: 'lean-local-plugin',
+          name: '本地功能插件',
+          type: 3,
+          api: 'csp_Local',
+          searchable: 0,
+          jar: 'local-plugin.jar',
+          ext: '{"local":true}',
+        },
+        {
+          key: 'lean-remote-plugin',
+          name: '远程功能插件',
+          type: 3,
+          api: 'csp_Remote',
+          searchable: 0,
+          jar: 'https://source.example/remote-plugin.jar',
+        },
+      ],
+      spider: 'https://source.example/spider.jar',
+    };
+    const leanQualityPool = {
+      updatedAt: new Date().toISOString(),
+      entries: [
+        ...verifiedQuickSites.map((site, index) => ({
+          key: site.key,
+          name: site.name,
+          grade: 'excellent',
+          speedMs: 10 + index,
+          result: 'ok',
+          consecutiveFailures: 0,
+        })),
+        ...quickType3Sites.map((site, index) => ({
+          key: site.key,
+          name: site.name,
+          grade: 'excellent',
+          speedMs: 100 + index,
+          result: 'ok',
+          consecutiveFailures: 0,
+          ...(jarProbeOkIndexes.has(index) ? { jarProbeResult: 'ok' } : {}),
+        })),
+        { key: 'lean-pinned-type3', name: '置顶插件源', grade: 'excellent', speedMs: 500, result: 'ok', consecutiveFailures: 0 },
+        { key: 'lean-nonquick-type3', name: '非快速插件源', grade: 'excellent', speedMs: 600, result: 'ok', consecutiveFailures: 0 },
+      ],
+    };
+    const leanQuota = {
+      startupMode: 'lean',
+      leanStartup: true,
+      maxParses: 3,
+      pinnedKeys: ['lean-pinned-type3'],
+      quotaSchemaVersion: 10,
+    };
+    const lean = makeApp({
+      mergedConfig: leanConfig,
+      qualityPool: leanQualityPool,
+      quota: leanQuota,
+    });
+    const leanSites = await readSites(await lean.app.request('https://box.example/'));
+    const leanKeys = new Set(leanSites.map((site) => site.key));
+    const keptRemoteType3 = leanSites
+      .filter((site) => site.key.startsWith('lean-type3-'))
+      .map((site) => site.key);
+    assert(keptRemoteType3.join(',') === 'lean-type3-05,lean-type3-20,lean-type3-21',
+      'lean startup must keep a small remote type3 budget and prefer jarProbeResult=ok sources; got ' + keptRemoteType3.join(','));
+    assert(!leanKeys.has('lean-type3-00'), 'lean startup must drop unprobed remote type3 sources once the probe-passing budget is full');
+    assert(!leanKeys.has('lean-type3-22'), 'lean startup must cap the remote type3 budget even for jar-probe-passing sources');
+    assert(leanKeys.has('lean-pinned-type3'), 'lean startup must keep pinned type3 sources');
+    assert(!leanKeys.has('lean-nonquick-type3'), 'lean startup must remove unpinned non-quick type3 sources');
+    assert(leanKeys.has('lean-local-plugin'), 'lean startup must keep non-searchable local functional plugins');
+    assert(!leanKeys.has('lean-remote-plugin'), 'lean startup must remove non-searchable remote JAR plugins');
+    assert(leanSites.filter((site) => site.key.startsWith('lean-json-quick-')).length === 22,
+      'lean startup must keep every non-type3 quick source regardless of the type3 budget');
+    assert(leanSites.filter((site) => site.key.startsWith('lean-json-quick-') && site.quickSearch !== 0).length >= 20,
+      'remote type3 plugins must not consume the non-type3 quick-search budget');
+    assert(leanSites.some((site) => site.type === 3), 'lean startup must retain type3 sites within policy');
+    const leanAuthSites = await readSites(await lean.app.request('https://box.example/auth/code-a/'));
+    assert(!leanAuthSites.some((site) => site.key === 'lean-type3-22'),
+      'authenticated root config must apply the same lean type3 trimming');
+    assert(leanAuthSites.some((site) => site.key === 'lean-type3-05'),
+      'authenticated root config must keep jar-probe-passing type3 sources inside the budget');
+
+    const snapshotRecovery = makeApp({
+      mergedConfig: { sites: [quickType3Sites[0]], spider: leanConfig.spider },
+      mergedConfigFull: leanConfig,
+      qualityPool: leanQualityPool,
+      quota: leanQuota,
+    });
+    const recoveredSites = await readSites(await snapshotRecovery.app.request('https://box.example/'));
+    assert(recoveredSites.some((site) => site.key === 'lean-type3-05'),
+      'full snapshot may restore eligible sources before startup trimming');
+    assert(!recoveredSites.some((site) => site.key === 'lean-type3-00'),
+      'lean startup must apply the same remote type3 budget after snapshot recovery');
+    assert(!recoveredSites.some((site) => site.key === 'lean-type3-33'),
+      'full snapshot must not re-expand root config after lean trimming');
+    const fullSites = await readSites(await snapshotRecovery.app.request('https://box.example/config-full.json'));
+    assert(fullSites.some((site) => site.key === 'lean-type3-33'),
+      '/config-full.json must preserve searchable type3 sources outside the startup budget');
+
+    const fullStartup = makeApp({
+      mergedConfig: leanConfig,
+      qualityPool: leanQualityPool,
+      quota: { ...leanQuota, startupMode: 'full', leanStartup: false },
+    });
+    const fullStartupSites = await readSites(await fullStartup.app.request('https://box.example/'));
+    assert(fullStartupSites.some((site) => site.key === 'lean-type3-33'),
+      'full startup mode must retain type3 sources beyond the quick-search budget');
+
+    const noType3Config = {
+      ...leanConfig,
+      sites: leanConfig.sites.filter((site) => site.type !== 3),
+    };
+    const noType3 = makeApp({
+      mergedConfig: noType3Config,
+      mergedConfigFull: noType3Config,
+      qualityPool: leanQualityPool,
+      quota: leanQuota,
+    });
+    const noType3Body = await (await noType3.app.request('https://box.example/')).json();
+    assert(!Object.prototype.hasOwnProperty.call(noType3Body, 'spider'),
+      'config without any remaining type3 source must omit the unused global spider');
+  }
+
+  {
+    // CF publishes type=3 sites without an own JAR that inherit the global
+    // remote spider. They must share the small remote-plugin startup budget
+    // and must not be mistaken for local inline plugins.
+    const sharedSpider = 'https://source.example/shared-spider.jar';
+    const startupQuickLimit = process.env.PORT ? 32 : 20;
+    const sharedQuickSites = Array.from({ length: 5 }, (_, index) => ({
+      key: 'shared-quick-' + index,
+      name: '共享插件源 ' + index,
+      type: 3,
+      api: 'csp_SharedQuick' + index,
+      searchable: 1,
+      quickSearch: 1,
+      ...(index === 0 ? { ext: '欢视' } : {}),
+    }));
+    const ordinaryQuickSites = Array.from({ length: startupQuickLimit + 2 }, (_, index) => ({
+      key: 'shared-json-quick-' + index,
+      name: '普通快速源 ' + index,
+      type: 1,
+      api: 'https://normal.example/json/' + index,
+      searchable: 1,
+      quickSearch: 1,
+    }));
+    const sharedConfig = {
+      sites: [
+        ...sharedQuickSites,
+        ...ordinaryQuickSites,
+        {
+          key: 'shared-nonquick',
+          name: '共享非快速插件',
+          type: 3,
+          api: 'csp_SharedNonQuick',
+          searchable: 1,
+          quickSearch: 0,
+        },
+        {
+          key: 'shared-plugin',
+          name: '共享功能插件',
+          type: 3,
+          api: 'csp_SharedPlugin',
+          searchable: 0,
+        },
+        {
+          key: 'shared-pinned',
+          name: '共享置顶插件',
+          type: 3,
+          api: 'csp_SharedPinned',
+          searchable: 1,
+          quickSearch: 0,
+        },
+      ],
+      spider: sharedSpider,
+    };
+    const sharedQualityPool = {
+      updatedAt: new Date().toISOString(),
+      entries: [
+        ...sharedQuickSites.map((site, index) => ({
+          key: site.key,
+          name: site.name,
+          grade: 'excellent',
+          speedMs: 100 + index,
+          result: 'ok',
+          consecutiveFailures: 0,
+          ...(index < 2 ? { jarProbeResult: 'ok' } : {}),
+        })),
+        ...ordinaryQuickSites.map((site, index) => ({
+          key: site.key,
+          name: site.name,
+          grade: 'excellent',
+          speedMs: 200 + index,
+          result: 'ok',
+          consecutiveFailures: 0,
+        })),
+        { key: 'shared-nonquick', name: '共享非快速插件', grade: 'excellent', speedMs: 300, result: 'ok', consecutiveFailures: 0 },
+        { key: 'shared-pinned', name: '共享置顶插件', grade: 'excellent', speedMs: 300, result: 'ok', consecutiveFailures: 0 },
+      ],
+    };
+    const sharedQuota = {
+      startupMode: 'lean',
+      leanStartup: true,
+      maxParses: 3,
+      pinnedKeys: ['shared-pinned'],
+      quotaSchemaVersion: 10,
+    };
+    const sharedApp = makeApp({
+      mergedConfig: sharedConfig,
+      qualityPool: sharedQualityPool,
+      quota: sharedQuota,
+    });
+    const sharedRoot = await readConfig(await sharedApp.app.request('https://box.example/'));
+    const sharedSites = sharedRoot.sites;
+    const sharedKeys = new Set(sharedSites.map((site) => site.key));
+    const keptSharedQuick = sharedSites
+      .filter((site) => site.key.startsWith('shared-quick-'))
+      .map((site) => site.key);
+    assert(keptSharedQuick.join(',') === 'shared-quick-0,shared-quick-1,shared-quick-2',
+      'sites inheriting a remote global spider must share the remote type3 startup budget; got ' + keptSharedQuick.join(','));
+    assert(!sharedKeys.has('shared-nonquick'), 'lean startup must drop unpinned non-quick sites that inherit a remote global spider');
+    assert(!sharedKeys.has('shared-plugin'), 'lean startup must drop non-searchable sites that inherit a remote global spider');
+    assert(sharedKeys.has('shared-pinned'), 'pinned sites inheriting a remote global spider must be kept');
+    const sharedOrdinary = sharedSites.filter((site) => site.key.startsWith('shared-json-quick-'));
+    assert(sharedOrdinary.length === startupQuickLimit + 2, 'ordinary quick-search sources must not be dropped by the remote type3 budget');
+    assert(sharedOrdinary.filter((site) => site.quickSearch === 1).length === startupQuickLimit,
+      'inherited-spider type3 sources must not consume the ordinary quick-search budget');
+    assert(sharedRoot.spider === sharedSpider,
+      'a config with retained inherited-spider type3 sources must keep the global spider');
+    const sharedFull = await readConfig(await sharedApp.app.request('https://box.example/config-full.json'));
+    assert(sharedFull.sites.some((site) => site.key === 'shared-nonquick')
+      && sharedFull.sites.some((site) => site.key === 'shared-plugin'),
+      '/config-full.json must still expose the complete inherited-spider source set');
+  }
+
+  {
     const expiredPool = {
       ...qualityPool,
       updatedAt: new Date(Date.now() - 8 * 24 * 60 * 60 * 1000).toISOString(),
@@ -990,6 +1368,27 @@ async function readSites(response) {
     assert(restrictedResponse.status === 200, 'cold-start restricted auth /live must return 200');
     assert(restrictedText.includes('测试直播A'), 'cold-start restricted auth /live must keep the allowed category');
     assert(!restrictedText.includes('测试直播B'), 'cold-start restricted auth /live must not leak categories whose limit is zero');
+
+    const cfRebuildReasons = [];
+    const cfColdLive = makeApp({
+      mergedConfig: { sites: mergedConfig.sites, lives: [] },
+      liveMergeMode: 'merged',
+      deps: {
+        triggerLiveRebuild: async (reason) => {
+          cfRebuildReasons.push(reason);
+          return { ok: true };
+        },
+      },
+    });
+    const cfColdResponse = await cfColdLive.app.request('https://box.example/live');
+    const cfColdText = await cfColdResponse.text();
+    assert(cfColdResponse.status === 200, 'CF cold /live must return 200 without blocking on rebuild');
+    assert(cfColdText === '', 'CF cold /live must return empty text while rebuilding');
+    assert(cfColdResponse.headers.get('x-live-source-state') === 'rebuilding',
+      'CF cold /live must report rebuilding while work runs in the background');
+    await new Promise((resolve) => setImmediate(resolve));
+    assert(cfRebuildReasons.length === 1 && cfRebuildReasons[0] === 'live-request-recovery',
+      'CF cold /live must schedule one deduplicated background rebuild');
   }
 
   {
@@ -1127,8 +1526,12 @@ async function readSites(response) {
     const defaultSites = await readSites(await defaultApp.request('https://box.example/'));
     const defaultFallbacks = defaultSites.filter((site) => site.key.startsWith('source-extra-fallback-'));
     const allDefaultFallbacks = defaultSites.filter((site) => site.key === 'source-client-fallback' || site.key.startsWith('source-extra-fallback-'));
-    assert(defaultFallbacks.length === 6 && allDefaultFallbacks.length === 7,
-      'root default must include every untestable searchable JAR without an implicit cap: ' + allDefaultFallbacks.map((site) => site.key).join(','));
+    const fullConfigSites = await readSites(await defaultApp.request('https://box.example/config-full.json'));
+    const fullConfigFallbacks = fullConfigSites.filter((site) => site.key === 'source-client-fallback' || site.key.startsWith('source-extra-fallback-'));
+    assert(allDefaultFallbacks.length === 3,
+      'default root must apply the remote type3 startup budget to JAR sources inheriting the global spider: ' + allDefaultFallbacks.map((site) => site.key).join(','));
+    assert(fullConfigFallbacks.length === 7,
+      '/config-full.json must retain every untestable searchable JAR without an implicit cap: ' + fullConfigFallbacks.map((site) => site.key).join(','));
     assert(defaultSites.findIndex((site) => site.key === 'source-excellent')
       < defaultSites.findIndex((site) => site.key === defaultFallbacks[0].key),
     'server-verified sources must precede client-runtime fallbacks');
@@ -1172,6 +1575,7 @@ async function readSites(response) {
       mergedConfig: expandedMergedConfig,
       qualityPool: expandedQualityPool,
       distribution: explicitAll,
+      quota: { startupMode: 'full', leanStartup: false },
     });
     const allSites = await readSites(await allApp.request('https://box.example/auth/all-fallback/'));
     assert(allSites.filter((site) => site.key.startsWith('source-extra-fallback-')).length === 6,
@@ -1771,6 +2175,146 @@ async function readSites(response) {
     }
     const sampleSite = byKey.get('source-excellent');
     assert(sampleSite && !('candidate' in sampleSite) && !('qualityPoolMember' in sampleSite), 'source response must not expose duplicate pool flags');
+  }
+
+  {
+    // ── 点播语义去重：API 等价写法合并，行为差异保留，展示字段不参与身份 ──
+    const apiVariants = [
+      { key: 'api-a', type: 1, api: 'https://vod.example/api.php/provide/vod/?ac=list', searchable: 1 },
+      { key: 'api-b', type: 1, api: 'https://vod.example/api.php/provide/vod', searchable: 1 },
+      { key: 'api-c', type: 1, api: 'https://vod.example/api.php/provide/vod/?pg=2&wd=test', searchable: 1 },
+      { key: 'api-d', type: 1, api: 'https://vod.example/api.php/provide/vod?wd=test&pg=2&ac=list', searchable: 1 },
+      { key: 'api-slash-q', type: 0, api: 'https://vod.example/xml?', searchable: 1 },
+      { key: 'api-slash', type: 0, api: 'https://vod.example/xml/', searchable: 1 },
+    ];
+    const apiDeduped = deduplicateSemanticSites(apiVariants);
+    assert(apiDeduped.map((site) => site.key).join(',') === 'api-a,api-c,api-slash-q',
+      'equivalent API forms must keep the first ranked entry: ' + apiDeduped.map((site) => site.key).join(','));
+
+    const typeDiff = deduplicateSemanticSites([
+      { key: 'type-xml', type: 0, api: 'https://vod.example/same', searchable: 1 },
+      { key: 'type-json', type: 1, api: 'https://vod.example/same', searchable: 1 },
+    ]);
+    assert(typeDiff.length === 2, 'different site types must never merge even with the same API');
+
+    const schemeDiff = deduplicateSemanticSites([
+      { key: 'scheme-http', type: 1, api: 'http://vod.example/api', searchable: 1 },
+      { key: 'scheme-https', type: 1, api: 'https://vod.example/api', searchable: 1 },
+    ]);
+    assert(schemeDiff.length === 2, 'http and https APIs must stay distinct');
+
+    const queryDiff = deduplicateSemanticSites([
+      { key: 'query-1', type: 1, api: 'https://vod.example/api?pg=1', searchable: 1 },
+      { key: 'query-2', type: 1, api: 'https://vod.example/api?pg=2', searchable: 1 },
+    ]);
+    assert(queryDiff.length === 2, 'non-equivalent query parameters must stay distinct');
+
+    const presentationVariants = [
+      {
+        key: 'present-a', name: '展示 A', type: 1, api: 'https://vod.example/present',
+        searchable: 1, filterable: 1, quickSearch: 1, changeable: 1, categories: ['电影'], style: 'list',
+      },
+      {
+        key: 'present-b', name: '展示 B', type: 1, api: 'https://vod.example/present/',
+        searchable: 1, filterable: 1, quickSearch: 0, changeable: 0, categories: ['剧集'], style: 'grid',
+      },
+    ];
+    const presentationDeduped = deduplicateSemanticSites(presentationVariants);
+    assert(presentationDeduped.length === 1 && presentationDeduped[0].key === 'present-a',
+      'name/key/categories/style/quickSearch/changeable must not prevent semantic dedupe');
+
+    const playUrlVariants = deduplicateSemanticSites([
+      { key: 'play-base', type: 1, api: 'https://vod.example/play', searchable: 1 },
+      { key: 'play-upper', type: 1, api: 'https://vod.example/play', searchable: 1, playUrl: '1' },
+      { key: 'play-lower', type: 1, api: 'https://vod.example/play', searchable: 1, playurl: '1' },
+    ]);
+    assert(playUrlVariants.length === 2 && playUrlVariants[1].key === 'play-upper',
+      'playUrl/playurl aliases must merge while differing play behavior stays distinct');
+
+    const playerTypeDiff = deduplicateSemanticSites([
+      { key: 'player-0', type: 1, api: 'https://vod.example/player', searchable: 1, playerType: 0 },
+      { key: 'player-2', type: 1, api: 'https://vod.example/player', searchable: 1, playerType: 2 },
+    ]);
+    assert(playerTypeDiff.length === 2, 'different playerType values must stay distinct');
+
+    const extVariants = deduplicateSemanticSites([
+      { key: 'ext-a', type: 1, api: 'https://vod.example/ext', searchable: 1, ext: { a: 1, b: 2 } },
+      { key: 'ext-b', type: 1, api: 'https://vod.example/ext', searchable: 1, ext: '{"b":2,"a":1}' },
+      { key: 'ext-c', type: 1, api: 'https://vod.example/ext', searchable: 1, ext: { a: 1, b: 3 } },
+    ]);
+    assert(extVariants.length === 2 && extVariants[0].key === 'ext-a' && extVariants[1].key === 'ext-c',
+      'ext objects and JSON strings must be stable-serialized before dedupe');
+
+    const jarDiff = deduplicateSemanticSites([
+      { key: 'jar-a', type: 3, api: 'csp_Same', searchable: 1, jar: 'https://vod.example/a.jar' },
+      { key: 'jar-b', type: 3, api: 'csp_Same', searchable: 1, jar: 'https://vod.example/b.jar' },
+    ]);
+    assert(jarDiff.length === 2, 'different per-site jars must stay distinct');
+
+    const headerVariants = deduplicateSemanticSites([
+      { key: 'header-a', type: 1, api: 'https://vod.example/header', searchable: 1, header: { Referer: 'https://a', UA: 'x' } },
+      { key: 'header-b', type: 1, api: 'https://vod.example/header', searchable: 1, header: '{"UA":"x","Referer":"https://a"}' },
+      { key: 'header-c', type: 1, api: 'https://vod.example/header', searchable: 1, header: { Referer: 'https://b', UA: 'x' } },
+    ]);
+    assert(headerVariants.length === 2 && headerVariants[1].key === 'header-c',
+      'header maps and JSON strings must be stable-serialized and preserve differing headers');
+
+    const timeoutVariants = deduplicateSemanticSites([
+      { key: 'timeout-num', type: 1, api: 'https://vod.example/timeout', searchable: 1, timeout: 10 },
+      { key: 'timeout-str', type: 1, api: 'https://vod.example/timeout', searchable: 1, timeout: '10' },
+      { key: 'timeout-other', type: 1, api: 'https://vod.example/timeout', searchable: 1, timeout: 20 },
+    ]);
+    assert(timeoutVariants.length === 2 && timeoutVariants[1].key === 'timeout-other',
+      'timeout differences must stay distinct while number/string equivalents merge');
+
+    const uaPanDiff = deduplicateSemanticSites([
+      { key: 'ua-a', type: 1, api: 'https://vod.example/ua', searchable: 1, ua: 'A' },
+      { key: 'ua-b', type: 1, api: 'https://vod.example/ua', searchable: 1, ua: 'B' },
+      { key: 'pan-a', type: 1, api: 'https://vod.example/pan', searchable: 1, pan: 'quark' },
+      { key: 'pan-b', type: 1, api: 'https://vod.example/pan', searchable: 1, pan: 'aliyun' },
+    ]);
+    assert(uaPanDiff.length === 4, 'different ua or pan values must stay distinct');
+
+    const flagDiff = deduplicateSemanticSites([
+      { key: 'search-1', type: 1, api: 'https://vod.example/searchable', searchable: 1, filterable: 1 },
+      { key: 'search-0', type: 1, api: 'https://vod.example/searchable', searchable: 0, filterable: 1 },
+      { key: 'filter-0', type: 1, api: 'https://vod.example/searchable', searchable: 1, filterable: 0 },
+    ]);
+    assert(flagDiff.length === 3, 'different searchable/filterable flags must stay distinct');
+
+    // 排序与截断：保留质量/置顶更靠前的条目，且先语义去重再按 maxSites 截断。
+    const rankedDuplicates = [
+      { key: 'rank-high', type: 1, api: 'https://rank.example/api', searchable: 1 },
+      { key: 'rank-low', type: 1, api: 'https://rank.example/api/?ac=list', searchable: 1 },
+      { key: 'rank-other', type: 1, api: 'https://rank.example/other', searchable: 1 },
+    ];
+    const gradeAll = () => 'excellent';
+    const pinKept = selectSiteDistribution(rankedDuplicates, {
+      selectionMode: 'simple',
+      maxSites: -1,
+      pinnedKeys: ['rank-low'],
+    }, gradeAll);
+    assert(pinKept.length === 2 && pinKept[0].key === 'rank-low',
+      'a pinned duplicate must be the retained copy after semantic dedupe');
+
+    const capped = selectSiteDistribution(rankedDuplicates, {
+      selectionMode: 'simple',
+      maxSites: 2,
+    }, gradeAll);
+    assert(capped.map((site) => site.key).join(',') === 'rank-high,rank-other',
+      'maxSites must truncate after semantic dedupe so duplicates cannot consume slots: ' + capped.map((site) => site.key).join(','));
+
+    const bucketSites = [
+      { key: 'bucket-dup-a', type: 0, api: 'https://bucket.example/xml', searchable: 1 },
+      { key: 'bucket-dup-b', type: 0, api: 'https://bucket.example/xml/', searchable: 1 },
+      { key: 'bucket-xml-next', type: 0, api: 'https://bucket.example/xml-next', searchable: 1 },
+    ];
+    const bucketed = selectSiteDistribution(bucketSites, {
+      selectionMode: 'category',
+      bucketLimits: { type: { xml: 2 } },
+    }, gradeAll);
+    assert(bucketed.map((site) => site.key).join(',') === 'bucket-dup-a,bucket-xml-next',
+      'semantic dedupe must run before bucket caps so a duplicate cannot displace the next unique source');
   }
 
   console.log('regression: route auth and source distribution checks passed');

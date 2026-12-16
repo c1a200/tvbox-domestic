@@ -4,12 +4,12 @@ import { Hono } from 'hono';
 import { MemoryCachedStorage } from './storage/cached';
 import type { Storage } from './storage/interface';
 import type { AppConfig, MacCMSSourceEntry, LiveSourceEntry, NameTransformConfig, EdgeProxyConfig, SearchQualityRunMode } from './core/types';
-import { KV_MERGED_CONFIG, KV_MERGED_CONFIG_FULL, KV_STARTUP_SITE_POOL, KV_MANUAL_SOURCES, KV_LAST_UPDATE, KV_LAST_UPDATE_ERROR, KV_MACCMS_SOURCES, KV_LIVE_SOURCES, KV_LIVE_MERGED_DATA, KV_LIVE_MERGED_TXT, KV_LIVE_MERGED_TXT_FALLBACK, KV_LIVE_MERGED_TXT_VERSION, KV_LIVE_RUNTIME_TXT, KV_LIVE_RUNTIME_TXT_VERSION, KV_LIVE_RUNTIME_EMPTY_AT, KV_BLACKLIST, LIVE_PROXY_TTL, IMG_PROXY_TTL, KV_NAME_TRANSFORM, KV_CRON_INTERVAL, DEFAULT_CRON_INTERVAL, KV_CRON_TIME, DEFAULT_CRON_TIME, isValidCronTime, normalizeCronTime, cronTimeFromSchedule, KV_SOURCE_HEALTH, KV_SPEED_TEST_ENABLED, KV_EDGE_PROXIES, KV_SEARCH_QUOTA_REPORT, KV_PARSE_HEALTH_REPORT, KV_AGG_LOGS, KV_BG_SETTINGS, KV_DEDUP_CONFIG, KV_LIVE_DISABLED, KV_LIVE_MERGE_MODE, KV_IGNORE_AGGREGATED_LIVES, KV_SMART_BASE_URL_ENABLED, KV_SITE_PROBE_DEPTH, KV_SITE_AUTO_CLEAN, KV_SITE_HEALTH_MAP, KV_CHANNEL_MERGED_TREE, KV_CHANNEL_RUNTIME_TREE, KV_CHANNEL_CANDIDATE_URLS, KV_LIVE_TEXT_PREFIX, KV_CREDENTIAL_DISTRIBUTION, KV_SEARCH_QUALITY_CANDIDATES, KV_LIVE_MERGE_REPORT, KV_LIVE_ATTACH_AUTH, KV_LIVE_OUTPUT_FINGERPRINT } from './core/config';
+import { KV_MERGED_CONFIG, KV_MERGED_CONFIG_FULL, KV_STARTUP_SITE_POOL, KV_MANUAL_SOURCES, KV_LAST_UPDATE, KV_LAST_UPDATE_ERROR, KV_MACCMS_SOURCES, KV_LIVE_SOURCES, KV_LIVE_MERGED_DATA, KV_LIVE_MERGED_TXT, KV_LIVE_MERGED_TXT_FALLBACK, KV_LIVE_MERGED_TXT_VERSION, KV_LIVE_RUNTIME_TXT, KV_LIVE_RUNTIME_TXT_VERSION, KV_LIVE_RUNTIME_EMPTY_AT, KV_BLACKLIST, LIVE_PROXY_TTL, IMG_PROXY_TTL, KV_NAME_TRANSFORM, KV_CRON_INTERVAL, DEFAULT_CRON_INTERVAL, KV_CRON_TIME, DEFAULT_CRON_TIME, isValidCronTime, normalizeCronTime, cronTimeFromSchedule, KV_SOURCE_HEALTH, KV_SPEED_TEST_ENABLED, KV_EDGE_PROXIES, KV_SEARCH_QUOTA_REPORT, KV_PARSE_HEALTH_REPORT, KV_AGG_LOGS, KV_BG_SETTINGS, KV_DEDUP_CONFIG, KV_LIVE_DISABLED, KV_LIVE_MERGE_MODE, KV_IGNORE_AGGREGATED_LIVES, KV_SMART_BASE_URL_ENABLED, KV_SITE_PROBE_DEPTH, KV_SITE_AUTO_CLEAN, KV_SITE_HEALTH_MAP, KV_CHANNEL_MERGED_TREE, KV_CHANNEL_RUNTIME_TREE, KV_CHANNEL_CANDIDATE_URLS, KV_LIVE_TEXT_PREFIX, KV_CREDENTIAL_DISTRIBUTION, KV_SEARCH_QUALITY_CANDIDATES, KV_LIVE_MERGE_REPORT, KV_LIVE_ATTACH_AUTH, KV_LIVE_OUTPUT_FINGERPRINT, KV_CLIENT_AUTH_DISTRIBUTION, KV_SEARCH_QUOTA, KV_SEARCH_QUALITY_POOL, KV_LIVE_DISTRIBUTION, KV_CHANNEL_SPEED_MAP, KV_CHANNEL_QUALITY_SNAPSHOT } from './core/config';
 import { getRequestBaseUrl, applyBaseUrlPlaceholder, assertHostAllowed } from './core/base-url';
 import { logger } from './core/logger';
 import { loadGroupOrder, saveGroupOrder } from './core/group-order';
 import { validateMacCMS } from './core/maccms';
-import { lookupJarUrl, isMd5Key, base64ToUint8Array, rewriteJarUrls, normalizeJarRequestKey, loadJarReadyKeys, markJarReady, getJarKeyForSite } from './core/jar-proxy';
+import { lookupJarUrl, isMd5Key, base64ToUint8Array, rewriteJarUrls, normalizeJarRequestKey, markJarReady, parseSpiderString } from './core/jar-proxy';
 import { BASE_URL_PLACEHOLDER } from './core/config';
 import { lookupLiveSource, listLiveProxyEntries, listAllLiveProxyEntries, isLiveProxyEntryDistributable, recordLiveProxyValidation, removeLiveProxyEntry, updateLiveProxyManifest, parseLiveProxyManifest, KV_LIVE_PROXY_MANIFEST } from './core/live-source';
 import { loadLiveDistribution, saveLiveDistribution, toLiveDistributionPolicy } from './core/live-distribution-store';
@@ -19,7 +19,7 @@ import { adminHtml } from './core/admin';
 import { dashboardHtml } from './core/dashboard';
 import { configEditorHtml } from './core/config-editor';
 import { siteFingerprint, loadBlacklist, saveBlacklist, saveRegexRule, deleteRegexRule, updateRegexRule, validateRegexRule, testRegexAgainstSites, applyBlacklist } from './core/blacklist';
-import { loadSearchQuota, saveSearchQuota, applySiteBucketLimits, normalizeSiteBucketLimits, classifySearchSource, selectSiteDistribution, SEARCH_SOURCE_CATEGORIES } from './core/search-quota';
+import { loadSearchQuota, saveSearchQuota, applySiteBucketLimits, normalizeSiteBucketLimits, classifySearchSource, selectSiteDistribution, SEARCH_SOURCE_CATEGORIES, DEFAULT_STARTUP_REMOTE_TYPE3_LIMIT } from './core/search-quota';
 import {
   loadQualityCandidates,
   loadQualityPool,
@@ -78,6 +78,7 @@ export interface AppDeps {
     deferRebuild?: boolean;
     rebuildOnly?: boolean;
   }) => Promise<unknown>; // 仅 Cloudflare 入口启用直播正文分片准备
+  triggerLiveRebuild?: (reason?: string) => Promise<unknown>; // 仅 Cloudflare 入口启用后台重建
   triggerQuality?: (mode: SearchQualityRunMode) => Promise<void>;   // Node/Docker 入口启用质量分级
   onCronIntervalChange?: (intervalMinutes: number, time?: string) => void;
   enableChannelProbe?: boolean; // 仅 Node/Docker 入口启用
@@ -294,7 +295,9 @@ export function createApp(deps: AppDeps): Hono {
   const app = new Hono();
 
   const rawStorage = deps.storage;
-  const storage = new MemoryCachedStorage(rawStorage);
+  const storage = rawStorage instanceof MemoryCachedStorage
+    ? rawStorage
+    : new MemoryCachedStorage(rawStorage);
 
   const origTriggerRefresh = deps.triggerRefresh;
   deps.triggerRefresh = async () => {
@@ -311,6 +314,54 @@ export function createApp(deps: AppDeps): Hono {
   const { config } = deps;
 
   // 同一 Worker 实例内合并直播刷新，避免并发请求重复下载同一批直播源。
+
+  async function prefetchStorageKeys(keys: readonly string[]): Promise<void> {
+    // Optional KV values may be missing or transiently unavailable; let the
+    // regular loaders preserve their existing fallback semantics on retry.
+    await Promise.all(keys.map((key) => storage.get(key).catch(() => null)));
+  }
+
+  async function prefetchClientContextStorage(): Promise<void> {
+    await prefetchStorageKeys([
+      KV_CLIENT_AUTH_DISTRIBUTION,
+      KV_CREDENTIAL_DISTRIBUTION,
+      KV_LIVE_MERGE_MODE,
+      ...(config.workerBaseUrl ? [] : [KV_SMART_BASE_URL_ENABLED]),
+    ]);
+  }
+
+  async function prefetchRootConfigStorage(
+    liveMode: LiveOutputMode,
+    includeQualityCandidates = true,
+  ): Promise<void> {
+    const keys = [
+      KV_MERGED_CONFIG,
+      KV_MERGED_CONFIG_FULL,
+      KV_SEARCH_QUOTA,
+      KV_BLACKLIST,
+      KV_SEARCH_QUALITY_POOL,
+      KV_LIVE_DISTRIBUTION,
+      KV_LIVE_ATTACH_AUTH,
+      KV_LIVE_PROXY_MANIFEST,
+    ];
+    if (includeQualityCandidates) keys.push(KV_SEARCH_QUALITY_CANDIDATES);
+    if (liveMode === 'merged') {
+      keys.push(
+        KV_CHANNEL_MERGED_TREE,
+        KV_CHANNEL_CANDIDATE_URLS,
+        KV_CHANNEL_QUALITY_SNAPSHOT,
+        KV_CHANNEL_SPEED_MAP,
+        KV_LIVE_DISABLED,
+        KV_IGNORE_AGGREGATED_LIVES,
+        KV_LIVE_OUTPUT_FINGERPRINT,
+        KV_LIVE_MERGED_TXT_VERSION,
+        KV_LIVE_RUNTIME_TXT_VERSION,
+        KV_LIVE_MERGED_TXT,
+        KV_LIVE_RUNTIME_TXT,
+      );
+    }
+    await prefetchStorageKeys(keys);
+  }
 
 
   async function markOutputDirty(): Promise<void> {
@@ -551,7 +602,14 @@ export function createApp(deps: AppDeps): Hono {
 
     // 根链接与鉴权码使用同一套质量池和分发规则。
     // “全部”表示质量池中所有符合条件的去重源，不是隐式只取少量后备源。
-    const quota = await loadSearchQuota(storage);
+    // 这些 KV 彼此独立，合并为一次并行读取，避免 CF 上串行等待多次 KV 往返。
+    const [quota, fullCandidateSites, trustedKeys, sourceBlacklist, qualityPool] = await Promise.all([
+      loadSearchQuota(storage),
+      loadFullCandidateSites(),
+      loadStoredFinalSiteKeys(),
+      loadBlacklist(storage),
+      loadQualityPool(storage).catch(() => null),
+    ]);
     const blockedKeys = new Set(quota.blockedKeys || []);
     const effectivePins = mergeSourcePins(quota, context.authCode || {});
     // 根链接置顶对所有鉴权码生效，鉴权码自己的置顶继续追加；
@@ -573,18 +631,15 @@ export function createApp(deps: AppDeps): Hono {
     // The final merged config may have been truncated by an old pool policy.
     // Restore objects from the pre-quota snapshot, then let the current config
     // override duplicate keys with newer upstream fields.
-    const fullCandidateSites = await loadFullCandidateSites();
     let sites = mergeSiteObjects(parsed.sites, fullCandidateSites);
     // Only the persisted final config is guaranteed to have passed the
     // blacklist. `parsed.sites` has already been merged with the full snapshot
     // by the startup builder, so trusting it would let a previously blocked
     // source slip back in. Re-check only the keys that are NOT present in the
     // stored final config, instead of hashing every served site.
-    const trustedKeys = await loadStoredFinalSiteKeys();
     const restoredKeys = new Set(
       sites.filter((site) => !trustedKeys.has(site.key)).map((site) => site.key),
     );
-    const sourceBlacklist = await loadBlacklist(storage);
     const hasFingerprintBlacklist = sourceBlacklist.sites.length > 0;
     const activeRegexRules = sourceBlacklist.regexRules.filter((rule) => rule.enabled);
     if (restoredKeys.size > 0 && (hasFingerprintBlacklist || activeRegexRules.length > 0)) {
@@ -627,7 +682,6 @@ export function createApp(deps: AppDeps): Hono {
     // and count limits are applied after this ordering, so a per-category N
     // means that category's own top N rather than whichever entries happened
     // to occur first in the merged config.
-    const qualityPool = await loadQualityPool(storage).catch(() => null);
     const qualityHealth = getQualityPoolHealth(qualityPool);
     // An expired pool is historical evidence, not an authoritative ranking.
     // If no usable snapshot exists, the caller below falls back to the complete
@@ -733,10 +787,14 @@ export function createApp(deps: AppDeps): Hono {
     return JSON.stringify(parsed);
   }
 
+  function applyClientPresentationToConfigBody(raw: string, context: ClientAuthContext): string {
+    const withBaseUrl = applyBaseUrlPlaceholder(raw, context.rootBaseUrl);
+    return applyAuthPrefixToProxyUrls(withBaseUrl, context);
+  }
+
   async function applyClientContextToConfigBody(raw: string, context: ClientAuthContext): Promise<string> {
-    let body = applyBaseUrlPlaceholder(raw, context.rootBaseUrl);
-    body = await applySourceDistribution(body, context);
-    return applyAuthPrefixToProxyUrls(body, context);
+    const distributed = await applySourceDistribution(raw, context);
+    return applyClientPresentationToConfigBody(distributed, context);
   }
   // ─── 本地字体（仅 Node 侧）──────────────────────────────
   if (!config.workerBaseUrl) {
@@ -753,13 +811,14 @@ export function createApp(deps: AppDeps): Hono {
 
   // ─── 占位符替换辅助 ────────────────────────────────────
   async function resolveBaseUrl(c: import('hono').Context): Promise<string | Response> {
+    if (config.workerBaseUrl) {
+      return config.workerBaseUrl.replace(/\/$/, '');
+    }
     const smartEnabled = (await storage.get(KV_SMART_BASE_URL_ENABLED)) === 'true';
     const dmzEnabled = process.env.DMZ === '0';
     const fallback = (config.localBaseUrl || '').replace(/\/$/, '');
 
-    if (config.workerBaseUrl) {
-      return config.workerBaseUrl.replace(/\/$/, '');
-    } else if (smartEnabled) {
+    if (smartEnabled) {
       const baseUrl = getRequestBaseUrl(c, fallback);
       if (!assertHostAllowed(baseUrl, fallback, dmzEnabled)) {
         logger.security('host-blocked', { host: baseUrl, fallback });
@@ -788,10 +847,16 @@ export function createApp(deps: AppDeps): Hono {
    * CF 与 Node/Render 共用同一质量池与分类策略；调用方可传入
    * 当前请求的真实根地址，未传时使用部署基址或占位符。
    */
-  async function getSeparatedLives(baseUrlOverride?: string): Promise<TVBoxLive[]> {
-    const distribution = await loadLiveDistribution(storage);
+  async function getSeparatedLives(
+    baseUrlOverride?: string,
+    preloadedDistribution?: LiveDistributionConfig,
+  ): Promise<TVBoxLive[]> {
+    const [distribution, allEntries] = await Promise.all([
+      preloadedDistribution ? Promise.resolve(preloadedDistribution) : loadLiveDistribution(storage),
+      listAllLiveProxyEntries(storage),
+    ]);
     const entries = selectLiveDistribution(
-      (await listAllLiveProxyEntries(storage)).filter(isLiveProxyEntryDistributable),
+      allEntries.filter(isLiveProxyEntryDistributable),
       toLiveDistributionPolicy(distribution),
     );
     const baseUrl = (
@@ -857,13 +922,17 @@ export function createApp(deps: AppDeps): Hono {
    */
   async function hasUsableMergedLiveOutput(
     distribution: LiveDistributionConfig,
+    preloadedMode?: LiveOutputMode,
   ): Promise<boolean> {
-    const liveMergeMode = (await storage.get(KV_LIVE_MERGE_MODE)) === 'merged' ? 'merged' : 'separated';
+    const liveMergeMode = preloadedMode
+      ?? ((await storage.get(KV_LIVE_MERGE_MODE)) === 'merged' ? 'merged' : 'separated');
     if (liveMergeMode !== 'merged') return false;
-    const expectedFingerprint = await computeLiveOutputFingerprint(storage, toLiveDistributionPolicy(distribution));
-    const cacheFingerprint = await storage.get(KV_LIVE_OUTPUT_FINGERPRINT);
-    const prebuiltVersion = await storage.get(KV_LIVE_MERGED_TXT_VERSION);
-    const runtimeVersion = await storage.get(KV_LIVE_RUNTIME_TXT_VERSION);
+    const [expectedFingerprint, cacheFingerprint, prebuiltVersion, runtimeVersion] = await Promise.all([
+      computeLiveOutputFingerprint(storage, toLiveDistributionPolicy(distribution)),
+      storage.get(KV_LIVE_OUTPUT_FINGERPRINT),
+      storage.get(KV_LIVE_MERGED_TXT_VERSION),
+      storage.get(KV_LIVE_RUNTIME_TXT_VERSION),
+    ]);
     const expectedVersion = `${liveMergeMode}:${expectedFingerprint}`;
     const freshCache = cacheFingerprint === expectedFingerprint
       && prebuiltVersion === expectedVersion
@@ -886,20 +955,23 @@ export function createApp(deps: AppDeps): Hono {
    * 依当前模式生成主配置应携带的直播入口。
    * CF separated 输出多个 /live/<key>；merged 与 Node/Render 都只输出一个 /live。
    */
-  async function resolveModeAwareLives(parsed: TVBoxConfig): Promise<TVBoxLive[]> {
-    const mode = await loadLiveOutputMode();
+  async function resolveModeAwareLives(
+    parsed: TVBoxConfig,
+    options?: { distribution?: LiveDistributionConfig; mode?: LiveOutputMode },
+  ): Promise<TVBoxLive[]> {
+    const mode = options?.mode ?? await loadLiveOutputMode();
     const baseUrl = config.workerBaseUrl
       ? config.workerBaseUrl.replace(/\/$/, '')
       : BASE_URL_PLACEHOLDER;
 
     if (mode === 'separated') {
-      return getSeparatedLives(baseUrl);
+      return getSeparatedLives(baseUrl, options?.distribution);
     }
 
     // 合并模式只有输出已经通过当前策略指纹校验时才下发聚合入口；
     // 否则宁可暂不附带，也不能让 App 解析空文本或旧模式产物。
-    const distribution = await loadLiveDistribution(storage);
-    if (!(await hasUsableMergedLiveOutput(distribution))) return [];
+    const distribution = options?.distribution ?? await loadLiveDistribution(storage);
+    if (!(await hasUsableMergedLiveOutput(distribution, mode))) return [];
 
     // 合并模式只允许一个聚合入口。保留旧入口的请求参数，但只保留一个。
     const existing = Array.isArray(parsed.lives) ? parsed.lives : [];
@@ -940,12 +1012,25 @@ export function createApp(deps: AppDeps): Hono {
       replaceMainConfigLives(parsed, []);
       return JSON.stringify(parsed);
     }
-    replaceMainConfigLives(parsed, await resolveModeAwareLives(parsed));
+    const [distribution, mode] = await Promise.all([
+      loadLiveDistribution(storage),
+      loadLiveOutputMode(),
+    ]);
+    replaceMainConfigLives(parsed, await resolveModeAwareLives(parsed, { distribution, mode }));
     return JSON.stringify(parsed);
   }
   /**
    * 客户端启动配置裁剪。完整聚合结果始终保存在 KV_MERGED_CONFIG，
-   * 根地址默认只返回启动必需项，避免影视仓串行初始化大量远程 JAR/解析器。
+   * 输入必须已经过 applySourceDistribution，避免全量快照在裁剪后重新补回。
+   *
+   * 轻量模式：
+   * - 非 type3 的快速搜索源仍按 maxStartupQuickSearch 分配 quickSearch 标记；
+   * - 置顶源始终保留；
+   * - 依赖远程 JAR/扩展的 type3 源使用独立的小额启动预算（默认 3），
+   *   预算内优先保留 jarProbeResult=ok 的源；
+   * - 不依赖远程扩展的本地功能性 type3 源保留；
+   * - 不可搜索且依赖远程扩展的 type3 源移除；
+   * - 完整源集合仍通过 /config-full.json 提供。
    */
   async function buildStartupConfig(cached: string, authCode?: ClientAuthCode): Promise<string> {
     let quota: SearchQuotaConfig;
@@ -962,181 +1047,115 @@ export function createApp(deps: AppDeps): Hono {
       return cached;
     }
 
-    const distributionSelectionMode = authCode?.selectionMode
-      || quota.selectionMode
-      || (authCode?.bucketLimits || quota.bucketLimits ? 'category' : 'simple');
-    const distributionBucketLimits = distributionSelectionMode === 'category'
-      ? (authCode?.bucketLimits ?? quota.bucketLimits)
-      : undefined;
-    const distributionMaxSites = authCode?.maxSites ?? quota.maxSites ?? -1;
-    const distributionPins = mergeSourcePins(quota, authCode || {});
-    const blockedKeys = new Set(
-      (quota.blockedKeys || []).filter((key): key is string => typeof key === 'string')
-    );
-    const allSites = Array.isArray(parsed.sites) ? parsed.sites : [];
-
-    // 优先使用全量质量分级池：池内已按“优 > 良 > 可用 > 未探测 > 不可用”
-    // 且同级按速度排序。它覆盖过滤不可达之前的完整可搜索池，因此可以
-    // 恢复被旧全局配额关掉的站点；实际下发数量由根策略或鉴权码控制。
-    let qualityPool = null;
-    try {
-      qualityPool = await loadQualityPool(storage);
-    } catch {
-      qualityPool = null;
-    }
-    const qualityHealth = getQualityPoolHealth(qualityPool);
-    // Do not let an old snapshot keep controlling the root after a prolonged
-    // outage. The aggregation config remains available, and full selection
-    // falls back to the complete deduplicated candidate set until grading recovers.
-    const effectiveQualityPool = qualityHealth.state === 'fresh' || qualityHealth.state === 'stale'
-      ? qualityPool
-      : null;
-
-    const qualityGradeByKey = new Map<string, SiteQualityGrade>();
-    if (effectiveQualityPool && Array.isArray(effectiveQualityPool.entries)) {
-      for (const entry of effectiveQualityPool.entries) {
-        if (!qualityGradeByKey.has(entry.key)) qualityGradeByKey.set(entry.key, entry.grade);
-      }
-    }
-
-    const [candidateSites, fullCandidateSites] = await Promise.all([
+    const currentSites = Array.isArray(parsed.sites) ? parsed.sites : [];
+    const [candidateSites, fullCandidateSites, qualityPool] = await Promise.all([
       loadQualityCandidates(storage).catch(() => []),
       loadFullCandidateSites(),
+      loadQualityPool(storage).catch(() => null),
     ]);
-    // The current/final config wins for mutable fields, while the complete
-    // snapshots restore source objects that a legacy quota removed.
-    const mergedCandidateSites = mergeSiteObjects(
-      [...candidateSites, ...allSites],
-      fullCandidateSites,
-    );
-    const candidateSearchableKeys = new Set(
-      mergedCandidateSites
-        .filter((site) => site.searchable === 1 && !blockedKeys.has(site.key))
-        .map((site) => site.key),
-    );
-
-    // 根链接和鉴权码默认都保留全部客户端后备源；质量池顺序仍然决定优先级。
-    // 只有明确的 0/N/-1 才会关闭、限制或全选 untestable。
-    const hasUntestableLimit = distributionBucketLimits?.quality?.untestable !== undefined;
-    const maxUntestable = hasUntestableLimit
-      ? distributionBucketLimits!.quality!.untestable!
-      : DEFAULT_CLIENT_FALLBACK_LIMIT;
-    const allowUntestable = maxUntestable !== 0;
-    const distributableKeys = distributableKeysFromPool(effectiveQualityPool, {
-      includeUntestable: allowUntestable,
-      maxUntestable,
-      eligibleKeys: candidateSearchableKeys,
-    });
-
-    const candidateByKey = new Map(
-      mergedCandidateSites
-        .filter((site) => !blockedKeys.has(site.key))
-        .map((site) => [site.key, site]),
-    );
-    const siteByKey = new Map(candidateByKey);
     // Restore the original quickSearch marker from the quality snapshots;
-    // maxQuickSearch may have zeroed it in the current merged config.
+    // maxQuickSearch may have zeroed it in the current merged config. Only
+    // sites that already survived distribution are restored here.
     const originalQuickSearch = new Map<string, number | undefined>();
     for (const site of [...candidateSites, ...fullCandidateSites]) {
-      if (!originalQuickSearch.has(site.key)) originalQuickSearch.set(site.key, site.quickSearch);
-    }
-    for (const [key, site] of siteByKey) {
-      if (originalQuickSearch.has(key)) siteByKey.set(key, { ...site, quickSearch: originalQuickSearch.get(key) });
-    }
-
-
-    let orderedSites: TVBoxSite[] = [];
-    if (effectiveQualityPool && Array.isArray(effectiveQualityPool.entries) && effectiveQualityPool.entries.length > 0) {
-      // 质量池只包含可搜索源；先按质量池顺序恢复它们，再补入不能由服务端
-      // 测速、但可能承载 JAR/扩展功能的非搜索源。类型数量限制会在这份
-      // 完整有序列表之后执行，保证“不选/前 N”对扩展源同样有效。
-      const restored: TVBoxSite[] = [];
-      const restoredKeys = new Set<string>();
-      for (const entry of effectiveQualityPool.entries) {
-        if (blockedKeys.has(entry.key)) continue;
-        const site = siteByKey.get(entry.key);
-        if (!site || site.searchable !== 1 || !distributableKeys.has(entry.key)) continue;
-        restored.push(site);
-        restoredKeys.add(site.key);
+      if (site && typeof site.key === 'string' && !originalQuickSearch.has(site.key)) {
+        originalQuickSearch.set(site.key, site.quickSearch);
       }
-      const functionalSites = [...siteByKey.values()].filter((site) => site.searchable !== 1 && !blockedKeys.has(site.key) && !restoredKeys.has(site.key));
-      orderedSites = [...restored, ...functionalSites];
-    } else {
-      // 质量池尚未生成/已过期时不另设隐式上限，合并当前配置与候选快照并按 key 去重。
-      const fallbackByKey = new Map<string, TVBoxSite>();
-      for (const site of [...allSites, ...candidateSites]) {
-        if (blockedKeys.has(site.key)) continue;
-        const current = siteByKey.get(site.key) || site;
-        if (!fallbackByKey.has(site.key)) fallbackByKey.set(site.key, current);
-      }
-      orderedSites = [...fallbackByKey.values()];
     }
+    const sitesWithOriginalQuickSearch = currentSites.map((site) => {
+      if (!originalQuickSearch.has(site.key)) return site;
+      return { ...site, quickSearch: originalQuickSearch.get(site.key) };
+    });
 
-    // 缓存启动链路和聚合下发链路共用同一套置顶占位规则。调用前已完成
-    // 屏蔽、质量池、可下发性和 sourceMode 门禁，置顶不会绕过它们。
-    orderedSites = selectSiteDistribution(
-      orderedSites,
-      {
-        selectionMode: distributionSelectionMode,
-        maxSites: distributionMaxSites,
-        bucketLimits: distributionSelectionMode === 'category' ? distributionBucketLimits : undefined,
-        pinnedKeys: distributionPins.pinnedKeys,
-        categoryPinnedKeys: distributionPins.categoryPinnedKeys,
-        enforceTypeOnNonSearchable: true,
-      },
-      (site) => qualityGradeByKey.get(site.key) || 'untestable',
-    );
-    // 轻量启动要等远程 JAR 已落到本部署缓存后再下发，避免客户端逐个等待
-    // 慢速上游；完整启动模式不做这层裁剪。客户端插件 type=3 源始终保留，
-    // 因为它们在客户端登录后可直接使用。/config-full.json 始终保留完整配置。
     const leanStartup = quota.startupMode !== 'full' && quota.leanStartup !== false;
-    let eligibleSites = orderedSites;
-    let jarReadyKeys = new Set<string>();
-    if (leanStartup) {
-      jarReadyKeys = await loadJarReadyKeys(storage);
-      eligibleSites = orderedSites.filter((site) => {
-        // 可搜索源不能因本部署尚未预取 JAR 而从根配置消失；
-        // JAR 就绪门槛只用于不可搜索的远程扩展，避免增加客户端启动等待。
-        if (site.type !== 3 || site.searchable === 1) return true;
-        const key = getJarKeyForSite(site, parsed.spider);
-        // 直连 CDN JAR 无需等待本部署预取；只有实际代理 JAR 才要求 ready。
-        return !key || jarReadyKeys.has(key);
-      });
-    }
-
-    // 置顶是用户显式选择，轻量启动时也保留；普通候选才按模式门控。
-    // 可搜索源数量由鉴权码控制，全局根配置不再按数量截断。
-    // selected 模式仅放行已勾选 key。
-
-    let startupSites = eligibleSites;
-
-    // 根配置的快速搜索是独立策略：0=不额外裁剪；非 0 时按最终顺序
-    // 仅保留前 N 个 quickSearch 源，其余仅关闭 quickSearch，不删站点。
     const startupQuickLimit = quota.maxStartupQuickSearch ?? 0;
-    if (startupQuickLimit > 0) {
-      let keptQuick = 0;
-      startupSites = startupSites.map((site) => {
-        if (site.searchable !== 1 || site.quickSearch === 0) return site;
-        if (keptQuick < startupQuickLimit) {
-          keptQuick++;
-          return site;
-        }
+    const pins = mergeSourcePins(quota, authCode || {});
+    const pinnedKeys = new Set([...pins.pinnedKeys, ...pins.categoryPinnedKeys]);
+    // type=3 的远程插件（含自有远程 JAR、继承全局远程 spider、相对 /jar/
+    // 路径与远程 JS API）会在客户端启动阶段触发下载/初始化；本地内联
+    // ext 或自有非远程 JAR 的功能插件不在此列。
+    const isRemotePluginUrl = (value: string): boolean => {
+      if (!value) return false;
+      const url = parseSpiderString(value).url;
+      return /^https?:\/\//i.test(url) || /\/jar\/[^/?#;]+/i.test(url);
+    };
+    const isRemoteJsApi = (value: string): boolean => {
+      if (!value) return false;
+      return /^https?:\/\//i.test(parseSpiderString(value).url);
+    };
+    const globalSpider = typeof parsed.spider === 'string' ? parsed.spider.trim() : '';
+    const globalSpiderRemote = isRemotePluginUrl(globalSpider);
+    const isRemoteType3Plugin = (site: TVBoxSite): boolean => {
+      if (site.type !== 3) return false;
+      const jar = typeof site.jar === 'string' ? site.jar.trim() : '';
+      const ext = typeof site.ext === 'string' ? site.ext.trim() : '';
+      const api = typeof site.api === 'string' ? site.api.trim() : '';
+      return isRemotePluginUrl(jar)
+        || isRemoteJsApi(ext)
+        || isRemoteJsApi(api)
+        || (!jar && globalSpiderRemote);
+    };
+
+    let keptQuick = 0;
+    let startupSites = sitesWithOriginalQuickSearch.map((site) => {
+      if (site.searchable !== 1 || site.quickSearch === 0) return site;
+      // 轻量模式下远程 type3 走独立预算，不挤占普通源的 quick 名额。
+      if (leanStartup && site.type === 3 && isRemoteType3Plugin(site)) return site;
+      if (startupQuickLimit > 0 && keptQuick >= startupQuickLimit) {
         return { ...site, quickSearch: 0 };
+      }
+      keptQuick++;
+      return site;
+    });
+
+    if (leanStartup) {
+      const jarProbeOkKeys = new Set<string>();
+      for (const entry of qualityPool?.entries || []) {
+        if (entry.jarProbeResult === 'ok') jarProbeOkKeys.add(entry.key);
+      }
+      // 可搜索、原本参与快速搜索且依赖远程扩展的 type3 源，按“预检通过优先，
+      // 其余保持质量池顺序”竞争独立启动预算；置顶源不占预算且始终保留。
+      const remoteType3Candidates = sitesWithOriginalQuickSearch.filter((site) => (
+        site.type === 3
+        && site.searchable === 1
+        && site.quickSearch !== 0
+        && isRemoteType3Plugin(site)
+        && !pinnedKeys.has(site.key)
+      ));
+      const rankedRemoteType3 = [
+        ...remoteType3Candidates.filter((site) => jarProbeOkKeys.has(site.key)),
+        ...remoteType3Candidates.filter((site) => !jarProbeOkKeys.has(site.key)),
+      ];
+      const allowedRemoteType3Keys = new Set(
+        rankedRemoteType3
+          .slice(0, Math.max(0, DEFAULT_STARTUP_REMOTE_TYPE3_LIMIT))
+          .map((site) => site.key),
+      );
+      startupSites = startupSites.filter((site) => {
+        if (site.type !== 3) return true;
+        if (pinnedKeys.has(site.key)) return true;
+        if (site.searchable !== 1) return !isRemoteType3Plugin(site);
+        if (!isRemoteType3Plugin(site)) return true;
+        if (site.quickSearch === 0) return false;
+        return allowedRemoteType3Keys.has(site.key);
       });
     }
 
     parsed.sites = startupSites;
     console.log('[startup] mode=' + (leanStartup ? 'lean' : 'full')
-      + ' jar-ready=' + jarReadyKeys.size
+      + ' sites-kept=' + parsed.sites.length
       + ' type3-kept=' + parsed.sites.filter((site) => site.type === 3).length);
 
     // 主配置是否附带直播由直播管理页统一控制；不再隐式截断为固定条数。
     // 关闭附带后，/live、/lives 与 /live.json 仍作为独立受鉴权链接可用。
-    const liveDistribution = await loadLiveDistribution(storage);
+    const [liveDistribution, liveMode] = await Promise.all([
+      loadLiveDistribution(storage),
+      loadLiveOutputMode(),
+    ]);
     if (!(await shouldAttachLives(liveDistribution, authCode))) {
       replaceMainConfigLives(parsed, []);
     } else {
-      replaceMainConfigLives(parsed, await resolveModeAwareLives(parsed));
+      replaceMainConfigLives(parsed, await resolveModeAwareLives(parsed, { distribution: liveDistribution, mode: liveMode }));
     }
 
     const parses = Array.isArray(parsed.parses) ? parsed.parses : [];
@@ -1154,19 +1173,19 @@ export function createApp(deps: AppDeps): Hono {
   // 分发边界；applySourceDistribution 会排除不在质量池中的 searchable
   // 源，untestable 默认保留、只有鉴权/根策略显式设为 0 时才排除。
   async function filterExcludedQualitySites(cached: string): Promise<string> {
-    let quota: SearchQuotaConfig;
-    try {
-      quota = await loadSearchQuota(storage);
-    } catch {
-      return cached;
-    }
+    const [quotaResult, qualityPoolResult] = await Promise.allSettled([
+      loadSearchQuota(storage),
+      loadQualityPool(storage),
+    ]);
+    if (quotaResult.status !== 'fulfilled') return cached;
+    const quota: SearchQuotaConfig = quotaResult.value;
 
     const blocked = new Set<string>(
       (quota.blockedKeys || []).filter((key): key is string => typeof key === 'string')
     );
     const qualityExcluded = new Set<string>();
-    try {
-      const pool = await loadQualityPool(storage);
+    if (qualityPoolResult.status === 'fulfilled') {
+      const pool = qualityPoolResult.value;
       const health = getQualityPoolHealth(pool);
       // An expired snapshot is no longer authoritative. Do not apply its
       // exclusions before the complete provisional distribution has a chance
@@ -1174,9 +1193,8 @@ export function createApp(deps: AppDeps): Hono {
       if (health.state === 'fresh' || health.state === 'stale') {
         for (const key of excludedQualityKeys(pool)) qualityExcluded.add(key);
       }
-    } catch {
-      // 显式屏蔽仍然生效，质量池缺失不应导致屏蔽失效。
     }
+    // 显式屏蔽仍然生效，质量池缺失不应导致屏蔽失效。
 
     if (blocked.size === 0 && qualityExcluded.size === 0) return cached;
 
@@ -1209,6 +1227,7 @@ export function createApp(deps: AppDeps): Hono {
 
   // ─── 主配置 ────────────────────────────────────────────
   const handleRootConfig = async (c: any) => {
+    await prefetchClientContextStorage();
     const baseUrl = await resolveBaseUrl(c);
     if (baseUrl instanceof Response) return baseUrl;
 
@@ -1219,6 +1238,7 @@ export function createApp(deps: AppDeps): Hono {
     }
     const ctx = resolved.context!;
 
+    await prefetchRootConfigStorage(await loadLiveOutputMode());
     let cached = await storage.get(KV_MERGED_CONFIG);
 
     if (!cached) {
@@ -1228,8 +1248,9 @@ export function createApp(deps: AppDeps): Hono {
       );
     }
 
+    cached = await applySourceDistribution(cached, ctx);
     cached = await buildStartupConfig(cached, ctx.authCode);
-    cached = await applyClientContextToConfigBody(cached, ctx);
+    cached = applyClientPresentationToConfigBody(cached, ctx);
 
     return configBody(cached, {
       'Content-Type': 'application/json; charset=utf-8',
@@ -1252,8 +1273,12 @@ export function createApp(deps: AppDeps): Hono {
       applyBaseUrlPlaceholder(text, authContext.rootBaseUrl),
       authContext,
     );
-    const liveDisabled = (await storage.get(KV_LIVE_DISABLED)) === 'true';
-    if (liveDisabled) {
+    const [liveDisabledRaw, liveDistribution, liveMergeModeRaw] = await Promise.all([
+      storage.get(KV_LIVE_DISABLED),
+      loadLiveDistribution(storage),
+      storage.get(KV_LIVE_MERGE_MODE),
+    ]);
+    if (liveDisabledRaw === 'true') {
       return c.body('', 200, {
         'Content-Type': 'text/plain; charset=utf-8',
         'Cache-Control': 'no-store',
@@ -1262,45 +1287,67 @@ export function createApp(deps: AppDeps): Hono {
       });
     }
 
-    const liveDistribution = await loadLiveDistribution(storage);
-    const liveMergeMode = (await storage.get(KV_LIVE_MERGE_MODE)) === 'merged' ? 'merged' : 'separated';
+    const liveMergeMode: LiveOutputMode = liveMergeModeRaw === 'merged' ? 'merged' : 'separated';
 
     // 客户端请求只读取聚合阶段/运行时重建好的缓存，绝不在请求路径回源。
     // 缓存必须与当前模式、策略和源清单指纹一致；旧 runtime 文本可能是
     // merged 时代产物，模式或策略已切换后继续返回会把错误线路下发给 App。
-    const expectedFingerprint = await computeLiveOutputFingerprint(storage, toLiveDistributionPolicy(liveDistribution));
-    const cacheFingerprint = await storage.get(KV_LIVE_OUTPUT_FINGERPRINT);
-    const prebuiltVersion = await storage.get(KV_LIVE_MERGED_TXT_VERSION);
-    const runtimeVersion = await storage.get(KV_LIVE_RUNTIME_TXT_VERSION);
+    const [expectedFingerprint, cacheFingerprint, prebuiltVersion, runtimeVersion] = await Promise.all([
+      computeLiveOutputFingerprint(storage, toLiveDistributionPolicy(liveDistribution)),
+      storage.get(KV_LIVE_OUTPUT_FINGERPRINT),
+      storage.get(KV_LIVE_MERGED_TXT_VERSION),
+      storage.get(KV_LIVE_RUNTIME_TXT_VERSION),
+    ]);
     const expectedVersion = `${liveMergeMode}:${expectedFingerprint}`;
     const freshCache = cacheFingerprint === expectedFingerprint
       && prebuiltVersion === expectedVersion
       && runtimeVersion === expectedVersion;
-    const prebuiltTxt = await storage.get(KV_LIVE_MERGED_TXT);
-    const hasUsablePrebuiltTxt = freshCache
-      && Boolean(prebuiltTxt && prebuiltTxt.trim()
+    if (freshCache) {
+      const prebuiltTxt = await storage.get(KV_LIVE_MERGED_TXT);
+      const hasUsablePrebuiltTxt = Boolean(prebuiltTxt && prebuiltTxt.trim()
         && prebuiltTxt !== KV_LIVE_MERGED_TXT_FALLBACK
         && prebuiltTxt.includes('#genre#'))
-      && !containsBlockedLiveUrl(prebuiltTxt!);
-    if (hasUsablePrebuiltTxt && prebuiltTxt) {
-      return c.body(renderLiveText(prebuiltTxt), 200, {
-        'Content-Type': 'text/plain; charset=utf-8',
-        'Cache-Control': 'no-store',
-        'Access-Control-Allow-Origin': '*',
-        'X-Live-Source-State': 'ready',
-      });
+        && !containsBlockedLiveUrl(prebuiltTxt!);
+      if (hasUsablePrebuiltTxt && prebuiltTxt) {
+        return c.body(renderLiveText(prebuiltTxt), 200, {
+          'Content-Type': 'text/plain; charset=utf-8',
+          'Cache-Control': 'no-store',
+          'Access-Control-Allow-Origin': '*',
+          'X-Live-Source-State': 'ready',
+        });
+      }
+
+      const runtimeTxt = await storage.get(KV_LIVE_RUNTIME_TXT);
+      const hasUsableRuntimeTxt = Boolean(runtimeTxt && runtimeTxt.trim() && runtimeTxt.includes('#genre#'))
+        && !containsBlockedLiveUrl(runtimeTxt!);
+      if (hasUsableRuntimeTxt && runtimeTxt) {
+        return c.body(renderLiveText(runtimeTxt), 200, {
+          'Content-Type': 'text/plain; charset=utf-8',
+          'Cache-Control': 'no-store',
+          'Access-Control-Allow-Origin': '*',
+          'X-Live-Source-State': 'runtime-cache',
+        });
+      }
     }
 
-    const runtimeTxt = await storage.get(KV_LIVE_RUNTIME_TXT);
-    const hasUsableRuntimeTxt = freshCache
-      && Boolean(runtimeTxt && runtimeTxt.trim() && runtimeTxt.includes('#genre#'))
-      && !containsBlockedLiveUrl(runtimeTxt!);
-    if (hasUsableRuntimeTxt && runtimeTxt) {
-      return c.body(renderLiveText(runtimeTxt), 200, {
+    // CF 请求线程不执行全量直播重建。旧缓存已失效时先快速返回空文本，
+    // 由 waitUntil 后台刷新，避免一次冷请求直接耗尽 Worker 资源并返回 503/1102。
+    if (config.workerBaseUrl && deps.triggerLiveRebuild) {
+      const rebuildTask = Promise.resolve()
+        .then(() => deps.triggerLiveRebuild!('live-request-recovery'))
+        .catch((error: unknown) => {
+          console.warn('[live] Background rebuild failed:', error instanceof Error ? error.message : String(error));
+        });
+      try {
+        c.executionCtx.waitUntil(rebuildTask);
+      } catch {
+        void rebuildTask;
+      }
+      return c.body('', 200, {
         'Content-Type': 'text/plain; charset=utf-8',
         'Cache-Control': 'no-store',
         'Access-Control-Allow-Origin': '*',
-        'X-Live-Source-State': 'runtime-cache',
+        'X-Live-Source-State': 'rebuilding',
       });
     }
 
@@ -1342,6 +1389,7 @@ export function createApp(deps: AppDeps): Hono {
 
   // ─── .json 下载别名 ────────────────────────────────────
   const handleIndexConfig = async (c: any) => {
+    await prefetchClientContextStorage();
     const baseUrl = await resolveBaseUrl(c);
     if (baseUrl instanceof Response) return baseUrl;
 
@@ -1352,12 +1400,14 @@ export function createApp(deps: AppDeps): Hono {
     }
     const ctx = resolved.context!;
 
+    await prefetchRootConfigStorage(await loadLiveOutputMode());
     let cached = await storage.get(KV_MERGED_CONFIG);
     if (!cached) {
       return c.json({ error: 'No config available yet.' }, 503);
     }
+    cached = await applySourceDistribution(cached, ctx);
     cached = await buildStartupConfig(cached, ctx.authCode);
-    cached = await applyClientContextToConfigBody(cached, ctx);
+    cached = applyClientPresentationToConfigBody(cached, ctx);
     return configBody(cached, {
       'Content-Type': 'application/json; charset=utf-8',
       'Cache-Control': 'no-store, no-cache, must-revalidate',
@@ -1373,6 +1423,7 @@ export function createApp(deps: AppDeps): Hono {
   const handleFullConfig = async (c: any) => {
     let stage = 'base-url';
     try {
+      await prefetchClientContextStorage();
       const baseUrl = await resolveBaseUrl(c);
       if (baseUrl instanceof Response) return baseUrl;
 
@@ -1383,6 +1434,9 @@ export function createApp(deps: AppDeps): Hono {
         return c.json({ error: resolved.failure.message, code: resolved.failure.code }, resolved.failure.status as any);
       }
       const ctx = resolved.context!;
+
+      stage = 'prefetch-full-config';
+      await prefetchRootConfigStorage(await loadLiveOutputMode(), false);
 
       stage = 'read-full-config';
       // 客户端入口必须读取黑名单过滤后的最终配置。KV_MERGED_CONFIG_FULL
@@ -1430,7 +1484,7 @@ export function createApp(deps: AppDeps): Hono {
       lives = await getSeparatedLives(authContext.rootBaseUrl);
     } else {
       // 合并模式只导出一个聚合入口，不能回放旧数据里的分离指针。
-      lives = await resolveModeAwareLives({} as TVBoxConfig);
+      lives = await resolveModeAwareLives({} as TVBoxConfig, { mode: liveOutputMode });
       lives = JSON.parse(
         applyBaseUrlPlaceholder(JSON.stringify(lives), authContext.rootBaseUrl),
       ) as TVBoxLive[];
@@ -1455,12 +1509,23 @@ export function createApp(deps: AppDeps): Hono {
   });
 
   app.get('/status-data', async (c) => {
-    const lastUpdateRaw = await storage.get(KV_LAST_UPDATE);
-    const storedUpdateError = await storage.get(KV_LAST_UPDATE_ERROR);
-    const sources = await storage.get(KV_MANUAL_SOURCES);
-    const macCMSSources = await storage.get(KV_MACCMS_SOURCES);
-    const liveSources = await storage.get(KV_LIVE_SOURCES);
-    const cached = await storage.get(KV_MERGED_CONFIG);
+    const [
+      lastUpdateRaw,
+      storedUpdateError,
+      sources,
+      macCMSSources,
+      liveSources,
+      cached,
+      dirty,
+    ] = await Promise.all([
+      storage.get(KV_LAST_UPDATE),
+      storage.get(KV_LAST_UPDATE_ERROR),
+      storage.get(KV_MANUAL_SOURCES),
+      storage.get(KV_MACCMS_SOURCES),
+      storage.get(KV_LIVE_SOURCES),
+      storage.get(KV_MERGED_CONFIG),
+      getDirtyMarker(storage),
+    ]);
 
     let siteCount = 0;
     let parseCount = 0;
@@ -1497,7 +1562,7 @@ export function createApp(deps: AppDeps): Hono {
       parses: parseCount,
       lives: liveCount,
       warnings,
-      dirty: await getDirtyMarker(storage),
+      dirty,
     });
   });
 
@@ -2565,7 +2630,11 @@ export function createApp(deps: AppDeps): Hono {
       // Keep cache version independent of client auth prefixes; cache the root form only.
       // Cache keys include the manifest revision so a source that becomes blocked or
       // loses its prebuilt text cannot be served from an older cache entry.
-      const manifest = parseLiveProxyManifest(await storage.get(KV_LIVE_PROXY_MANIFEST));
+      const [manifestRaw, runtimeRevisionRaw] = await Promise.all([
+        storage.get(KV_LIVE_PROXY_MANIFEST),
+        storage.get(KV_LIVE_RUNTIME_TXT_VERSION),
+      ]);
+      const manifest = parseLiveProxyManifest(manifestRaw);
       const manifestEntry = manifest?.entries.find((item) => item.key === key);
       const canDistributeManifestEntry = Boolean(manifestEntry && isLiveProxyEntryDistributable(manifestEntry));
       const manifestRevision = manifest
@@ -2573,7 +2642,7 @@ export function createApp(deps: AppDeps): Hono {
         : 'none';
       // 测速表变化会推动统一输出重建并更新 runtime 版本；把它与清单修订号一起
       // 放入缓存键，确保成功/失败状态变化后不会继续命中旧的已筛文本。
-      const runtimeRevision = (await storage.get(KV_LIVE_RUNTIME_TXT_VERSION)) || 'none';
+      const runtimeRevision = runtimeRevisionRaw || 'none';
       const cacheRevision = `filter-${LIVE_SOURCE_FILTER_VERSION}:${runtimeRevision}:${manifestRevision}`;
       const cacheKey = cache
         ? new Request(`https://live-cache.internal/live/${encodeURIComponent(key)}?v=${encodeURIComponent(cacheRevision)}`)
@@ -2596,7 +2665,10 @@ export function createApp(deps: AppDeps): Hono {
         return new Response(applyAuthPrefixToProxyUrls(cachedText, authContext), { status: 200, headers });
       }
 
-      const source = await lookupLiveSource(key, storage);
+      const [source, prebuilt] = await Promise.all([
+        lookupLiveSource(key, storage),
+        storage.get(`${KV_LIVE_TEXT_PREFIX}${key}`),
+      ]);
       if (!source || isBlockedLiveSource(source)) {
         if (source && isBlockedLiveSource(source)) {
           if (cacheKey) await cache!.delete(cacheKey);
@@ -2605,7 +2677,6 @@ export function createApp(deps: AppDeps): Hono {
         return emptyLiveSourceResponse(source ? 'blocked' : 'missing');
       }
 
-      const prebuilt = await storage.get(`${KV_LIVE_TEXT_PREFIX}${key}`);
       if (!prebuilt || !prebuilt.trim() || !prebuilt.includes('#genre#')) {
         // 聚合阶段尚未准备好文本的入口不可下发；不回源、不报错，避免污染客户端体验。
         if (cacheKey) await cache!.delete(cacheKey);
@@ -2614,11 +2685,14 @@ export function createApp(deps: AppDeps): Hono {
 
       // 单源预构建文本只是候选池，不能直接下发。它与 /live 使用同一套
       // 当前 probeVersion、验真优先、后备保护、失败剔除、质量排序和条数上限。
-      const distribution = await loadLiveDistribution(storage);
+      const [distribution, channelSpeedMap] = await Promise.all([
+        loadLiveDistribution(storage),
+        loadChannelSpeedMap(storage),
+      ]);
       const channelLimit = toLiveDistributionPolicy(distribution).maxUrlsPerChannel;
       const verifiedGroups = applyChannelSpeedToGroups(
         parseLiveGroupsFromTxt(prebuilt),
-        await loadChannelSpeedMap(storage),
+        channelSpeedMap,
         undefined,
         channelLimit,
         {

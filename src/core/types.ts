@@ -379,13 +379,13 @@ export interface SearchQualityEntry {
   consecutiveFailures: number;
   // JAR/远程扩展的服务端元数据预检。失败是软降级，不等于客户端执行失败。
   jarProbeResult?: 'ok' | 'error' | 'timeout' | 'not_probed';
+  jarProbedAt?: string;
   jarSpeedMs?: number | null;
   jarHttpStatus?: number;
   jarBytes?: number;
   jarMd5Verified?: boolean;
   jarZipValid?: boolean;
   jarCached?: boolean;
-  jarProbedAt?: string;
   /** 0-1000 unified ranking score; higher is better. */
   qualityScore?: number;
   /** Confidence of the server-side assessment, 0-1. */

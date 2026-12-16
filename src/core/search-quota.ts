@@ -61,6 +61,13 @@ function defaultParseLimit(): number {
   return isNodeRuntime() ? 3 : 3;
 }
 
+/**
+ * 轻量启动根配置中保留的远程 JAR/扩展 type=3 可搜索源数量上限。
+ * 这些源会在 TVBox 启动阶段触发远程插件下载/初始化，是启动慢的主要来源。
+ * 置顶源不占用该预算；预算内优先保留 JAR 元数据预检通过的源。
+ */
+export const DEFAULT_STARTUP_REMOTE_TYPE3_LIMIT = 3;
+
 function createDefaultSearchQuota(): SearchQuotaConfig {
   return {
     maxQuickSearch: defaultQuickSearchLimit(),
@@ -325,6 +332,114 @@ export function applySiteBucketLimits(
   });
 }
 
+type SemanticSiteFields = TVBoxSite & {
+  playurl?: string;
+  ua?: string;
+  header?: string | Record<string, unknown>;
+  timeout?: number | string;
+};
+
+function stableJsonStringify(value: unknown): string {
+  if (value === null) return 'null';
+  if (typeof value === 'number') return Number.isFinite(value) ? String(value) : 'null';
+  if (typeof value === 'boolean') return value ? 'true' : 'false';
+  if (typeof value === 'string') return JSON.stringify(value);
+  if (Array.isArray(value)) return '[' + value.map((item) => stableJsonStringify(item)).join(',') + ']';
+  if (typeof value === 'object') {
+    const record = value as Record<string, unknown>;
+    const keys = Object.keys(record)
+      .filter((key) => record[key] !== undefined)
+      .sort();
+    return '{' + keys.map((key) => JSON.stringify(key) + ':' + stableJsonStringify(record[key])).join(',') + '}';
+  }
+  return JSON.stringify(String(value));
+}
+
+function serializeStableConfigValue(value: unknown): string {
+  if (value === undefined || value === null) return '';
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (!trimmed) return '';
+    if (trimmed[0] === '{' || trimmed[0] === '[') {
+      try {
+        return stableJsonStringify(JSON.parse(trimmed));
+      } catch {
+        return trimmed;
+      }
+    }
+    return trimmed;
+  }
+  return stableJsonStringify(value);
+}
+
+function normalizeSiteApiForSemanticKey(api: unknown, type: number): string {
+  const raw = typeof api === 'string' ? api.trim() : '';
+  if (!raw || (type !== 0 && type !== 1) || !/^https?:\/\//i.test(raw)) return raw;
+  try {
+    const url = new URL(raw);
+    const protocol = url.protocol.toLowerCase();
+    const auth = url.username
+      ? url.username + (url.password ? ':' + url.password : '') + '@'
+      : '';
+    // MacCMS 的 ac=list 只是列表探测参数，与省略它或显式传空值的请求等价。
+    const pairs: Array<[string, string]> = [];
+    for (const [key, value] of url.searchParams.entries()) {
+      if (key.toLowerCase() === 'ac' && value.trim().toLowerCase() === 'list') continue;
+      pairs.push([key, value]);
+    }
+    pairs.sort((a, b) => (
+      a[0] === b[0]
+        ? (a[1] < b[1] ? -1 : a[1] > b[1] ? 1 : 0)
+        : (a[0] < b[0] ? -1 : 1)
+    ));
+    const params = new URLSearchParams();
+    for (const [key, value] of pairs) params.append(key, value);
+    const search = params.toString();
+    const pathname = url.pathname.replace(/\/+$/, '');
+    return `${protocol}//${auth}${url.host.toLowerCase()}${pathname}${search ? '?' + search : ''}`;
+  } catch {
+    return raw;
+  }
+}
+
+function buildSemanticSiteKey(site: TVBoxSite): string {
+  const extended = site as SemanticSiteFields;
+  const type = typeof site.type === 'number' && Number.isFinite(site.type) ? site.type : 0;
+  const playUrl = extended.playUrl ?? extended.playurl ?? '';
+  return JSON.stringify([
+    type,
+    normalizeSiteApiForSemanticKey(site.api, type),
+    typeof site.jar === 'string' ? site.jar.trim() : '',
+    serializeStableConfigValue(site.ext),
+    typeof playUrl === 'string' ? playUrl.trim() : String(playUrl),
+    site.playerType ?? '',
+    site.pan ?? '',
+    extended.ua ?? '',
+    serializeStableConfigValue(extended.header),
+    extended.timeout === undefined || extended.timeout === null ? '' : String(extended.timeout),
+    site.searchable ?? '',
+    site.filterable ?? '',
+    site.click ?? '',
+  ]);
+}
+
+/**
+ * 按最终源对象的语义去重：同一 API 的等价写法（尾部 /、空 ?、ac=list、
+ * query 顺序）且播放行为字段一致时只保留排序靠前的一条。name/key、分类、
+ * style、quickSearch 等展示或辅助字段不参与身份判定。
+ */
+export function deduplicateSemanticSites(sites: readonly TVBoxSite[]): TVBoxSite[] {
+  const seen = new Set<string>();
+  const output: TVBoxSite[] = [];
+  for (const site of sites) {
+    const semanticKey = buildSemanticSiteKey(site);
+    if (seen.has(semanticKey)) continue;
+    seen.add(semanticKey);
+    output.push(site);
+  }
+  return output;
+}
+
 /**
  * 选择最终点播源。
  *
@@ -378,21 +493,23 @@ export function selectSiteDistribution(
     ordered.push(...categoryPinned, ...bucket.filter((site) => !pinnedSet.has(site.key)));
   }
 
+  // 语义去重必须发生在 maxSites 截断和分桶之前，避免等价副本占用下发名额。
+  const semanticOrdered = deduplicateSemanticSites(ordered);
   const maxSites = typeof policy.maxSites === 'number' && Number.isFinite(policy.maxSites)
     ? Math.floor(policy.maxSites)
     : -1;
   if ((policy.selectionMode || 'simple') === 'simple') {
-    return maxSites >= 0 ? ordered.slice(0, maxSites) : ordered;
+    return maxSites >= 0 ? semanticOrdered.slice(0, maxSites) : semanticOrdered;
   }
 
   return policy.bucketLimits
     ? applySiteBucketLimits(
-        ordered,
+        semanticOrdered,
         policy.bucketLimits,
         gradeForSite,
         { enforceTypeOnNonSearchable: policy.enforceTypeOnNonSearchable === true },
       )
-    : ordered;
+    : semanticOrdered;
 }
 
 const QUALITY_EXCELLENT_MS = 1000;

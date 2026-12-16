@@ -1141,6 +1141,67 @@ assert(groupOfChannel('北京卫视') === '卫视', 'satellite channel must stay
 assert(groupOfChannel('综合频道') === '地方·其他', 'local group without a detectable region must use 地方·其他');
 assert(classifiedTxt.includes('地方·黑龙江,#genre#'), 'output must expose the 地方·黑龙江 group header');
 assert(classifiedTxt.includes('地方·上海,#genre#'), 'output must expose the 地方·上海 group header');
+
+// ── 17b-2. 聚合频道名画质后缀归一：安全合并，不误伤独立频道 ──
+const suffixNormalizationGroups = [{
+  group: '央视',
+  channels: [
+    { name: 'CCTV-1', urls: ['http://name-suffix.example/cctv1'] },
+    { name: 'CCTV-1 (720p)', urls: ['http://name-suffix.example/cctv1-720'] },
+    { name: 'CCTV-1 HD (1080p)', urls: ['http://name-suffix.example/cctv1-1080'] },
+    { name: 'CCTV-1 高清', urls: ['http://name-suffix.example/cctv1-hd'] },
+    { name: 'CCTV-5', urls: ['http://name-suffix.example/cctv5'] },
+    { name: 'CCTV-5+', urls: ['http://name-suffix.example/cctv5plus'] },
+    { name: 'CCTV-5+ (1080p)', urls: ['http://name-suffix.example/cctv5plus-1080'] },
+    { name: 'CCTV-4', urls: ['http://name-suffix.example/cctv4'] },
+    { name: 'CCTV-4 Asia (720p)', urls: ['http://name-suffix.example/cctv4-asia'] },
+    { name: 'CCTV-4 America (576p)', urls: ['http://name-suffix.example/cctv4-america'] },
+    { name: 'CCTV-4K', urls: ['http://name-suffix.example/cctv4k'] },
+    { name: 'CCTV-4K HD (1080p)', urls: ['http://name-suffix.example/cctv4k-1080'] },
+    { name: 'CCTV-8K', urls: ['http://name-suffix.example/cctv8k'] },
+    { name: 'CCTV-8K HD (1080p)', urls: ['http://name-suffix.example/cctv8k-1080'] },
+    { name: 'CCTV8K超高清.2160P', urls: ['http://name-suffix.example/cctv8k-2160'] },
+  ],
+}, {
+  group: '其他',
+  channels: [
+    { name: 'CGTN', urls: ['http://name-suffix.example/cgtn'] },
+    { name: 'CGTN (1080p)', urls: ['http://name-suffix.example/cgtn-1080'] },
+    { name: 'CGTN SD', urls: ['http://name-suffix.example/cgtn-sd'] },
+    { name: 'CGTN英语', urls: ['http://name-suffix.example/cgtn-en'] },
+    { name: 'Love Nature', urls: ['http://name-suffix.example/love-nature'] },
+    { name: 'Love Nature HD (1080p)', urls: ['http://name-suffix.example/love-nature-1080'] },
+    { name: '苏州4K', urls: ['http://name-suffix.example/suzhou-4k'] },
+    { name: 'Channel 8 (Singapore) (720p)', urls: ['http://name-suffix.example/channel8'] },
+  ],
+}];
+const suffixNormalizationTxt = formatAggregatedLiveGroupsAsTxt(suffixNormalizationGroups);
+const suffixNormalizationParsed = parseLiveGroupsFromTxt(suffixNormalizationTxt);
+const suffixChannels = new Map();
+for (const group of suffixNormalizationParsed) {
+  for (const channel of group.channels) suffixChannels.set(channel.name, channel.urls);
+}
+assert((suffixChannels.get('CCTV-1')?.length || 0) === 4,
+  'CCTV-1 resolution/quality suffixes must merge into one canonical channel');
+assert((suffixChannels.get('CCTV-5+')?.length || 0) === 2 && (suffixChannels.get('CCTV-5')?.length || 0) === 1,
+  'CCTV-5+ suffix variants must merge together without joining CCTV-5');
+assert((suffixChannels.get('CCTV-4K')?.length || 0) === 2,
+  'CCTV-4K HD (1080p) must merge into CCTV-4K');
+assert((suffixChannels.get('CCTV-8K')?.length || 0) === 3,
+  'CCTV-8K variants including dot-resolution form must merge into CCTV-8K');
+assert((suffixChannels.get('CGTN')?.length || 0) === 3 && (suffixChannels.get('CGTN英语')?.length || 0) === 1,
+  'CGTN suffix variants must merge without swallowing CGTN language channels');
+assert((suffixChannels.get('Love Nature')?.length || 0) === 2,
+  'ordinary channels must strip only safe composite resolution descriptors');
+assert(suffixChannels.has('苏州4K') && !suffixChannels.has('苏州'),
+  'a bare 4K brand suffix on an ordinary channel must be preserved');
+assert((suffixChannels.get('Channel 8 (Singapore)')?.length || 0) === 1,
+  'parenthesized region names must survive resolution stripping');
+assert((suffixChannels.get('CCTV-4')?.length || 0) === 1
+  && (suffixChannels.get('CCTV-4 Asia')?.length || 0) === 1
+  && (suffixChannels.get('CCTV-4 America')?.length || 0) === 1,
+  'CCTV-4 regional variants must not merge into CCTV-4 after resolution stripping');
+
 // ── 17c. 超大目录扁平细分：平台/语义子目录，不改变频道总数 ──
 const subgroupGroups = [{
   group: '一起看',
@@ -2198,6 +2259,7 @@ async function testEmptyProbeDoesNotRevokeMatureText() {
   });
   try {
     const matureMemory = new Map();
+    const recentSuccessAt = new Date(Date.now() - 60 * 60 * 1000).toISOString();
     matureMemory.set('live_proxy_manifest', JSON.stringify({
       version: 4,
       signature: 'mature-probe-seed',
@@ -2205,7 +2267,7 @@ async function testEmptyProbeDoesNotRevokeMatureText() {
         key,
         url: sourceUrl,
         textReady: true,
-        successfulAt: '2026-11-23T00:00:00.000Z',
+        successfulAt: recentSuccessAt,
       })],
     }));
     matureMemory.set('live_txt:' + key, '央视,#genre#\nCCTV-1,http://old-mature.example/live');

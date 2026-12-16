@@ -17,7 +17,7 @@ import type {
 } from './types';
 import type { Storage } from '../storage/interface';
 import { batchSiteSpeedTest, isSiteProbeable, type SiteProbeResult } from './speedtest';
-import { probeJarHealth, applyJarProbeToEntry, isRemoteJarSite, type JarProbeResult } from './jar-health';
+import { probeJarHealth, applyJarProbeToEntry, isRemoteJarSite, resolveProbeJarSource, type JarProbeResult } from './jar-health';
 import { isInvalidProbeFailure } from './probe-classification';
 import { classifySearchSource } from './search-quota';
 import { calculateQualityScore, compareQualityEntries, normalizeQualityGrade, qualityConfidenceForEntry, qualityScoreForEntry } from './quality-ranking';
@@ -556,15 +556,19 @@ function normalizeSnapshot(raw: unknown): SearchQualitySnapshot | null {
       httpStatus,
       failureKind: invalidFailure ? 'invalid' : failureKind,
       consecutiveFailures: typeof entry.consecutiveFailures === 'number' ? entry.consecutiveFailures : 0,
-      // Recompute the score after a legacy unusable -> fallback migration.
-      qualityScore: typeof entry.qualityScore === 'number' ? entry.qualityScore : undefined,
+      qualityScore: undefined,
       qualityConfidence: typeof entry.qualityConfidence === 'number' ? entry.qualityConfidence : undefined,
       jarProbeResult,
+      jarProbedAt: typeof entry.jarProbedAt === 'string' ? entry.jarProbedAt : undefined,
       category: typeof entry.category === 'string' ? entry.category : undefined,
     };
+    // Always rebuild the score from current signals so legacy formulas and
+    // grade migrations cannot leave a stale score that outranks fresh sources.
+    normalized.qualityScore = calculateQualityScore(normalized);
     if (softProbeFailure || softJarFailure) {
-      normalized.qualityScore = calculateQualityScore(normalized);
-      normalized.qualityConfidence = softProbeFailure ? 0.2 : 0.2;
+      normalized.qualityConfidence = 0.2;
+    } else if (grade !== rawGrade && normalized.qualityConfidence === undefined) {
+      normalized.qualityConfidence = qualityConfidenceForEntry(normalized);
     }
     return normalized;
   }) as SearchQualitySnapshot['entries'];
@@ -572,7 +576,9 @@ function normalizeSnapshot(raw: unknown): SearchQualitySnapshot | null {
   const grades = buildGrades(sorted);
   const coverageRaw = parsed.coverage && typeof parsed.coverage === 'object' ? parsed.coverage : {};
   return {
-    updatedAt: typeof parsed.updatedAt === 'string' ? parsed.updatedAt : new Date().toISOString(),
+    // A snapshot without a persisted timestamp is not fresh. Never fabricate
+    // "now" here, or an old pool would be promoted to a fresh ranking on read.
+    updatedAt: typeof parsed.updatedAt === 'string' ? parsed.updatedAt : '',
     total: typeof parsed.total === 'number' ? parsed.total : sorted.length,
     graded: sorted.filter((entry) => entry.result !== 'not_probed').length,
     coverage: {
@@ -771,15 +777,24 @@ export async function runQualityGrading(
   }
 
   const healthMap = options.healthMap ?? await loadHealthMap(storage);
+  const globalSpider = await resolveProbeJarSource(storage, options.globalSpider);
   const jarProbeMap = await probeJarHealth(
     storage,
     allSearchable,
     previousEntries,
-    options.globalSpider,
+    globalSpider,
     { budgetMs: options.jarBudgetMs, onProgress: options.onJarProgress },
   );
-  const entries = buildQualityEntries(allSearchable, probeMap, previousEntries, healthMap, jarProbeMap, options.globalSpider);
-  const snapshot = buildSnapshot(allSearchable.length, entries, allSearchable);
+  const entries = buildQualityEntries(allSearchable, probeMap, previousEntries, healthMap, jarProbeMap, globalSpider);
+  const hasFreshEvidence = hasFreshSiteProbe(probeMap)
+    || hasFreshJarProbe(jarProbeMap, previousEntries);
+  // Aggregation piggybacks on its own site probes (markRun=false). When it
+  // produced no new evidence (speed test disabled or probe budget exhausted),
+  // preserve the previous timestamp instead of extending the freshness TTL.
+  const updatedAt = options.markRun === false
+    ? (hasFreshEvidence ? new Date().toISOString() : previous?.updatedAt || '')
+    : new Date().toISOString();
+  const snapshot = buildSnapshot(allSearchable.length, entries, allSearchable, updatedAt);
   await persistQualitySnapshot(storage, snapshot);
   await persistQualityCandidates(storage, allSearchable);
   if (options.markRun !== false) await markQualityRun(storage, new Date(), mode, options.timezone);
@@ -916,11 +931,12 @@ function buildSnapshot(
   total: number,
   entries: SearchQualitySnapshot['entries'],
   sites: TVBoxSite[] = [],
+  updatedAt = new Date().toISOString(),
 ): SearchQualitySnapshot {
   const sorted = sortQualityEntries(entries);
   const grades = buildGrades(sorted);
   return {
-    updatedAt: new Date().toISOString(),
+    updatedAt,
     total,
     graded: sorted.filter((entry) => entry.result !== 'not_probed').length,
     coverage: buildCoverage(sites, sorted),
@@ -934,6 +950,25 @@ function buildSnapshot(
       usableMaxMs: QUALITY_THRESHOLDS.usable,
     },
   };
+}
+
+function hasFreshSiteProbe(probeMap: Map<string, SiteProbeResult>): boolean {
+  for (const probe of probeMap.values()) {
+    if (probe.result !== 'not_probed') return true;
+  }
+  return false;
+}
+
+function hasFreshJarProbe(
+  jarProbeMap: Map<string, JarProbeResult>,
+  previousEntries: Map<string, SearchQualitySnapshot['entries'][number]>,
+): boolean {
+  for (const probe of jarProbeMap.values()) {
+    if (!probe.probedAt) continue;
+    const previous = previousEntries.get(probe.siteKey);
+    if (!previous || previous.jarProbedAt !== probe.probedAt) return true;
+  }
+  return false;
 }
 
 async function persistQualitySnapshot(storage: Storage, snapshot: SearchQualitySnapshot): Promise<void> {
@@ -1021,10 +1056,11 @@ export async function runQualityGradingChunk(
     mode = 'full';
     target = allSearchable;
   }
+  const resolvedGlobalSpider = await resolveProbeJarSource(storage, globalSpider);
   const start = Math.max(0, Math.floor(cursor));
   if (start >= target.length) {
-    const entries = buildQualityEntries(allSearchable, new Map(), previousEntries, await loadHealthMap(storage), await probeJarHealth(storage, allSearchable, previousEntries, globalSpider), globalSpider);
-    const snapshot = buildSnapshot(allSearchable.length, entries, allSearchable);
+    const entries = buildQualityEntries(allSearchable, new Map(), previousEntries, await loadHealthMap(storage), await probeJarHealth(storage, allSearchable, previousEntries, resolvedGlobalSpider), resolvedGlobalSpider);
+    const snapshot = buildSnapshot(allSearchable.length, entries, allSearchable, previous?.updatedAt || '');
     await persistQualitySnapshot(storage, snapshot);
     await persistQualityCandidates(storage, allSearchable);
     await markQualityRun(storage, new Date(), mode, timezone);
@@ -1034,9 +1070,16 @@ export async function runQualityGradingChunk(
   const batch = target.slice(start, start + Math.max(1, batchSize));
   const probeMap = await batchSiteSpeedTest(batch, 3000, false, 6, 25000);
   const healthMap = await loadHealthMap(storage);
-    const jarProbeMap = await probeJarHealth(storage, allSearchable, previousEntries, globalSpider);
-    const entries = buildQualityEntries(allSearchable, probeMap, previousEntries, healthMap, jarProbeMap, globalSpider);
-  const snapshot = buildSnapshot(allSearchable.length, entries, allSearchable);
+  const jarProbeMap = await probeJarHealth(storage, allSearchable, previousEntries, resolvedGlobalSpider);
+  const entries = buildQualityEntries(allSearchable, probeMap, previousEntries, healthMap, jarProbeMap, resolvedGlobalSpider);
+  const hasFreshEvidence = hasFreshSiteProbe(probeMap)
+    || hasFreshJarProbe(jarProbeMap, previousEntries);
+  const snapshot = buildSnapshot(
+    allSearchable.length,
+    entries,
+    allSearchable,
+    hasFreshEvidence ? new Date().toISOString() : (previous?.updatedAt || ''),
+  );
   await persistQualitySnapshot(storage, snapshot);
   const done = start + batch.length >= target.length;
   // 候选快照在同一次分片运行中保持不变，仅在起点或终点落盘，避免重复占用 KV。

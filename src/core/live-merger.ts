@@ -496,6 +496,38 @@ export function formatLiveGroupsAsTxt(
   return formatLiveGroupsAsTxtInternal(groups, false, undefined, maxUrlsPerChannel);
 }
 
+const AGGREGATE_RESOLUTION_TOKEN = '(?:2160|1080|720|576|480)[pi]';
+const AGGREGATE_BRACKET_RESOLUTION_RE = new RegExp(
+  `(?:\\s*(?:BD|HD|SD|VGA|UHD|FHD))?\\s*[（(\\[【]\\s*${AGGREGATE_RESOLUTION_TOKEN}\\s*[）)\\]】]\\s*$`,
+  'i',
+);
+const AGGREGATE_BARE_COMPOSITE_RESOLUTION_RE = new RegExp(
+  `\\s*(?:BD|HD|SD|VGA|UHD|FHD)[\\s._-]*${AGGREGATE_RESOLUTION_TOKEN}\\s*$`,
+  'i',
+);
+const AGGREGATE_BARE_RESOLUTION_RE = new RegExp(
+  `[\\s._-]*${AGGREGATE_RESOLUTION_TOKEN}\\s*$`,
+  'i',
+);
+const AGGREGATE_CCTV_QUALITY_SUFFIX_RE =
+  /[\s._-]*(?:超高清|高清|超清|蓝光|频道|UHD|FHD|HD|SD|VGA)$/i;
+// CCTV-4 Asia/America 等是独立区域频道，不能被普通 CCTV 数字规则并入 CCTV-4。
+const AGGREGATE_CCTV_REGION_SUFFIX_RE =
+  /^(?:asia|america(?:s)?|europe|africa|oceania|australia|middle[-_\s]?east|亚洲|美洲|欧洲|非洲|大洋洲|亚太)/i;
+
+function stripAggregateResolutionDescriptor(raw: string): string {
+  let current = raw;
+  for (let i = 0; i < 6; i += 1) {
+    const next = current
+      .replace(AGGREGATE_BRACKET_RESOLUTION_RE, '')
+      .replace(AGGREGATE_BARE_COMPOSITE_RESOLUTION_RE, '')
+      .replace(AGGREGATE_BARE_RESOLUTION_RE, '');
+    if (next === current) break;
+    current = next;
+  }
+  return current.replace(/(?:\s*[（(]\s*[）)])+\s*$/g, '').trim();
+}
+
 /**
  * 聚合 TXT 输出使用的央视主频道别名归一。
  *
@@ -504,37 +536,58 @@ export function formatLiveGroupsAsTxt(
  * 有独立语义的名称不能被合并。这里只归一主频道，频道线路仍由
  * formatAggregatedLiveGroupsAsTxt 按 URL 去重合并。
  *
- * 画质后缀只对 CCTV/中央/央视 前缀的名称剥离，避免把“苏州4K”
+ * 安全剥离的分辨率描述符（如 1080p、HD (1080p)）对所有频道生效；
+ * 裸 HD/SD 和 4K/8K 品牌后缀只在对应品牌阶段处理，避免把“苏州4K”
  * “东方卫视4K”“变形金刚_4K”这类本身带 4K 的普通频道名改掉。
  */
 function canonicalAggregateChannelName(raw: string): string {
   // 聚合输出中上游常用 [BD]/[HD]/[SD]/[VGA] 标画质。它们是同一频道的
   // 不同线路，不应当因前缀不同而拆成多个频道名；单源 /live/<key> 输出
   // 不经过这里，仍保留上游原始名称。
-  const base = sanitizeTxtLabel(raw, '未命名')
-    .replace(/^\s*\[(?:BD|HD|SD|VGA|UHD|FHD)\]\s*/i, '')
-    .replace(/^\s*[（(]\s*(?:BD|HD|SD|VGA|UHD|FHD)\s*[）)]\s*/i, '')
-    .trim();
+  const base = stripAggregateResolutionDescriptor(
+    sanitizeTxtLabel(raw, '未命名')
+      .replace(/^\s*\[(?:BD|HD|SD|VGA|UHD|FHD)\]\s*/i, '')
+      .replace(/^\s*[（(]\s*(?:BD|HD|SD|VGA|UHD|FHD)\s*[）)]\s*/i, '')
+      .trim(),
+  );
+  // CGTN 只清理画质后缀，保留语言/频道后缀，“CGTN英语”等仍是独立名称。
+  if (/^CGTN/i.test(base)) {
+    return /^CGTN(?:[\s._-]*(?:UHD|FHD|HD|SD|高清|超清))*$/i.test(base)
+      ? 'CGTN'
+      : base;
+  }
   if (!/^(?:CCTV|中央|央视)/i.test(base)) return base;
-  const cleaned = base
-    .replace(/\s*(?:高清|超清|蓝光|1080p?|720p?)$/i, '')
+
+  let cleaned = base;
+  for (let i = 0; i < 6; i += 1) {
+    const next = cleaned.replace(AGGREGATE_CCTV_QUALITY_SUFFIX_RE, '');
+    if (next === cleaned) break;
+    cleaned = next;
+  }
+  cleaned = cleaned
     .replace(/[-_\s]*(?:咪咕|移动)$/i, '')
     .replace(/[（(]\s*[）)]\s*$/g, '')
     .trim();
+  if (!cleaned) return base;
+
   // CCTV4K/CCTV8K 等超高清频道是独立频道，不参与普通 CCTV 数字频道归一。
-  const ultraHd = base.match(/^(?:CCTV|中央|央视)[-_\s]*(4k|8k)(?:\s*超(?:高清)?)?$/i);
+  const ultraHd = cleaned.match(/^(?:CCTV|中央|央视)[-_\s]*(4k|8k)$/i);
   if (ultraHd) return `CCTV-${ultraHd[1].toUpperCase()}`;
-  // CCTV5 plus / CCTV5plus体育赛事 先归一为 CCTV-5+，避免落入普通 5 频道。
-  if (/^(?:CCTV|中央|央视)[-_\s]*0*5(?:\s*plus|\s*plus\s*5)/i.test(cleaned)) return 'CCTV-5+';
-  // 兼容 CCTV-01广州、CCTV-13FYtv、CCTV-5+体育赛事、CCTV-7国防军事 等后缀。
+  // 带着 4K/8K 品牌和其他语义的名称（如 CCTV-4K America）不得落入普通 4 频道。
+  if (/^(?:CCTV|中央|央视)[-_\s]*(?:4k|8k)/i.test(cleaned)) return cleaned;
+  // CCTV5 plus / CCTV5plus体育赛事 / CCTV-5+体育赛事 先归一为 CCTV-5+。
+  if (/^(?:CCTV|中央|央视)[-_\s]*0*5\s*(?:\+|plus|plus\s*5|5\s*plus)/i.test(cleaned)) {
+    return 'CCTV-5+';
+  }
+  // 兼容 CCTV-01广州、CCTV-13FYtv、CCTV-7国防军事 等后缀。
   const match = cleaned.match(
-    /^(?:CCTV|中央|央视)[-_\s]*(?:0*(\d{1,2}))(\+)?(?:[-_\s]*(\d+(?:[A-Za-z]*|[\u4e00-\u9fa5]{1,8})?|[A-Za-z][A-Za-z0-9]*|[\u4e00-\u9fa5]{1,8}))?$/i,
+    /^(?:CCTV|中央|央视)[-_\s]*(?:0*(\d{1,2}))(\+)?(?:[-_\s]*([A-Za-z0-9\u4e00-\u9fa5]+))?$/i,
   );
   if (!match) return cleaned;
   const number = Number(match[1]);
   if (!Number.isInteger(number) || number < 1 || number > 17) return cleaned;
-  // 兼容 CCTV5 plus / CCTV5plus体育赛事 这类上游写法。
-  if (number === 5 && /(?:5\s*plus|plus\s*5)/i.test(cleaned)) return 'CCTV-5+';
+  const suffix = match[3] || '';
+  if (AGGREGATE_CCTV_REGION_SUFFIX_RE.test(suffix)) return cleaned;
   return `CCTV-${number}${match[2] ? '+' : ''}`;
 }
 

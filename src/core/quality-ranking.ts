@@ -25,9 +25,9 @@ export function normalizeQualityGrade(value: unknown): SiteQualityGrade {
 }
 
 export function qualityScoreForEntry(entry: Pick<SearchQualityEntry, 'grade' | 'speedMs' | 'consecutiveFailures' | 'qualityScore'>): number {
-  if (typeof entry.qualityScore === 'number' && Number.isFinite(entry.qualityScore)) {
-    return Math.max(0, Math.min(1000, Math.round(entry.qualityScore)));
-  }
+  // Always derive the score from current grading signals. A persisted score
+  // may come from an older formula or from a grade migrated during snapshot
+  // normalization, so trusting it can outrank fresh evidence.
   return calculateQualityScore(entry);
 }
 
@@ -39,11 +39,13 @@ export function qualityScoreForEntry(entry: Pick<SearchQualityEntry, 'grade' | '
 export function calculateQualityScore(
   entry: Pick<SearchQualityEntry, 'grade' | 'speedMs' | 'consecutiveFailures' | 'jarProbeResult'>,
 ): number {
-  let score = SCORE_BY_GRADE[normalizeQualityGrade(entry.grade)];
+  const grade = normalizeQualityGrade(entry.grade);
+  if (grade === 'unusable') return 0;
+  let score = SCORE_BY_GRADE[grade];
   if (typeof entry.speedMs === 'number' && Number.isFinite(entry.speedMs)) {
     score += Math.max(0, 80 - Math.min(80, entry.speedMs / 100));
   }
-  if (normalizeQualityGrade(entry.grade) === 'untestable' && entry.jarProbeResult === 'ok') {
+  if (grade === 'untestable' && entry.jarProbeResult === 'ok') {
     // A valid remote JAR is still client-executed, but its metadata is known
     // to be fetchable and structurally valid, so it is a better fallback than
     // an entirely unverified extension.
