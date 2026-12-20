@@ -119,6 +119,12 @@ const PROBEABLE_POOL_GRADES = new Set<SiteQualityGrade>([
   'timeout',
 ]);
 
+export function isServerVerifiedGrade(grade: unknown): boolean {
+  if (grade === 'excellent' || grade === 'good' || grade === 'usable') return true;
+  const raw = normalizeGrade(grade);
+  return SERVER_VERIFIED_GRADES.has(raw);
+}
+
 function isNodeRuntime(): boolean {
   return typeof process !== 'undefined' && !!process.env.PORT;
 }

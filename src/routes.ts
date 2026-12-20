@@ -10,7 +10,7 @@ import { getRequestBaseUrl, applyBaseUrlPlaceholder, assertHostAllowed } from '.
 import { logger } from './core/logger';
 import { loadGroupOrder, saveGroupOrder } from './core/group-order';
 import { validateMacCMS } from './core/maccms';
-import { lookupJarUrl, isMd5Key, base64ToUint8Array, rewriteJarUrls, normalizeJarRequestKey, markJarReady, removeJarReady, parseSpiderString } from './core/jar-proxy';
+import { lookupJarUrl, isMd5Key, base64ToUint8Array, uint8ArrayToBase64, rewriteJarUrls, normalizeJarRequestKey, markJarReady, removeJarReady, parseSpiderString, KV_JAR_BIN_PREFIX } from './core/jar-proxy';
 import { validateJarBytes } from './core/jar-validation';
 import { BASE_URL_PLACEHOLDER } from './core/config';
 import { lookupLiveSource, listLiveProxyEntries, listAllLiveProxyEntries, isLiveProxyEntryDistributable, recordLiveProxyValidation, removeLiveProxyEntry, updateLiveProxyManifest, parseLiveProxyManifest, KV_LIVE_PROXY_MANIFEST } from './core/live-source';
@@ -36,6 +36,7 @@ import {
   qualityScoreForEntry,
   DEFAULT_CLIENT_FALLBACK_LIMIT,
   getQualityPoolHealth,
+  isServerVerifiedGrade,
 } from './core/quality';
 import { loadClientDistribution, saveClientDistribution, findClientAuthCode, normalizeClientDistributionConfig, createClientAuthCode } from './core/client-auth-store';
 import { mergeSourcePins, reconcileSourcePins, type SourcePinScopes } from './core/source-pins';
@@ -54,11 +55,13 @@ export interface AggregationTriggerResult {
   started: boolean;
   running: boolean;
   completed: boolean;
+  status?: 'completed' | 'skipped' | 'running' | 'error';
   skipped?: boolean;
   timedOut?: boolean;
   abandoned?: boolean;
   runId?: string;
   startedAt?: string;
+  updatedAt?: string;
   phase?: string;
   elapsedMs?: number;
   message?: string;
@@ -103,7 +106,7 @@ const JAR_FAILURE_MAP_MAX_ENTRIES = 256;
 const jarFailureRetryAt = new Map<string, number>();
 
 function jarFailureScope(config: AppConfig): string {
-  return config.workerBaseUrl ? 'cf' : 'node';
+  return config.platform;
 }
 
 function jarFailureRetrySeconds(scope: string, key: string, now = Date.now()): number {
@@ -174,8 +177,9 @@ export function configResponseCacheKey(
   kind: ConfigResponseKind,
   rootBaseUrl: string,
   authPrefix: string,
+  lastUpdate = '',
 ): string {
-  return `${kind}|${rootBaseUrl}|${authPrefix}`;
+  return `${kind}|${rootBaseUrl}|${authPrefix}|${lastUpdate}`;
 }
 
 function isPrivateOrLocalHostname(hostname: string): boolean {
@@ -379,15 +383,7 @@ export function createApp(deps: AppDeps): Hono {
     : new MemoryCachedStorage(rawStorage);
 
   const origTriggerRefresh = deps.triggerRefresh;
-  const triggerRefresh = async () => {
-    const result = await origTriggerRefresh();
-    return result ?? {
-      started: true,
-      running: false,
-      completed: true,
-      message: 'Refresh completed',
-    };
-  };
+  const triggerRefresh = async () => origTriggerRefresh();
 
   const { config } = deps;
 
@@ -404,7 +400,8 @@ export function createApp(deps: AppDeps): Hono {
       KV_CLIENT_AUTH_DISTRIBUTION,
       KV_CREDENTIAL_DISTRIBUTION,
       KV_LIVE_MERGE_MODE,
-      ...(config.workerBaseUrl ? [] : [KV_SMART_BASE_URL_ENABLED]),
+      KV_LAST_UPDATE,
+      ...(config.baseUrlMode === 'local' ? [KV_SMART_BASE_URL_ENABLED] : []),
     ]);
   }
 
@@ -927,7 +924,7 @@ export function createApp(deps: AppDeps): Hono {
     return applyAuthPrefixToProxyUrls(withBaseUrl, context);
   }
   // ─── 本地字体（仅 Node 侧）──────────────────────────────
-  if (!config.workerBaseUrl) {
+  if (config.platform === 'node') {
     app.route('/', createStaticAssetsRouter());
   }
 
@@ -941,15 +938,15 @@ export function createApp(deps: AppDeps): Hono {
 
   // ─── 占位符替换辅助 ────────────────────────────────────
   async function resolveBaseUrl(c: import('hono').Context): Promise<string | Response> {
-    if (config.workerBaseUrl) {
-      return config.workerBaseUrl.replace(/\/$/, '');
+    if (config.baseUrlMode === 'request') {
+      return getRequestBaseUrl(c, config);
     }
     const smartEnabled = (await storage.get(KV_SMART_BASE_URL_ENABLED)) === 'true';
     const dmzEnabled = process.env.DMZ === '0';
     const fallback = (config.localBaseUrl || '').replace(/\/$/, '');
 
     if (smartEnabled) {
-      const baseUrl = getRequestBaseUrl(c, fallback);
+      const baseUrl = getRequestBaseUrl(c, config, fallback);
       if (!assertHostAllowed(baseUrl, fallback, dmzEnabled)) {
         logger.security('host-blocked', { host: baseUrl, fallback });
         return c.json({ error: 'Non-LAN access denied. Set DMZ=0 to allow.' }, 403);
@@ -973,7 +970,7 @@ export function createApp(deps: AppDeps): Hono {
   /**
    * 从已验证的直播代理清单构建 FongMi 分离入口。
    * CF 与 Node/Render 共用同一质量池与分类策略；调用方可传入
-   * 当前请求的真实根地址，未传时使用部署基址或占位符。
+   * 当前请求的真实根地址，未传时保存占位符，响应阶段再按请求展开。
    */
   async function getSeparatedLives(
     baseUrlOverride?: string,
@@ -989,7 +986,6 @@ export function createApp(deps: AppDeps): Hono {
     );
     const baseUrl = (
       baseUrlOverride
-      || config.workerBaseUrl
       || BASE_URL_PLACEHOLDER
     ).replace(/\/$/, '');
     return entries.map((entry) => ({
@@ -1089,9 +1085,7 @@ export function createApp(deps: AppDeps): Hono {
     options?: { distribution?: LiveDistributionConfig; mode?: LiveOutputMode },
   ): Promise<TVBoxLive[]> {
     const mode = options?.mode ?? await loadLiveOutputMode();
-    const baseUrl = config.workerBaseUrl
-      ? config.workerBaseUrl.replace(/\/$/, '')
-      : BASE_URL_PLACEHOLDER;
+    const baseUrl = BASE_URL_PLACEHOLDER;
 
     if (mode === 'separated') {
       return getSeparatedLives(baseUrl, options?.distribution);
@@ -1226,11 +1220,21 @@ export function createApp(deps: AppDeps): Hono {
       });
     } else {
       const jarProbeOkKeys = new Set<string>();
+      const serverVerifiedKeys = new Set<string>();
       const startupQualityOrder = new Map<string, number>();
       for (const [index, entry] of (qualityPool?.entries || []).entries()) {
         if (entry.jarProbeResult === 'ok') jarProbeOkKeys.add(entry.key);
+        if (isServerVerifiedGrade(entry.grade)) serverVerifiedKeys.add(entry.key);
         if (!startupQualityOrder.has(entry.key)) startupQualityOrder.set(entry.key, index);
       }
+      // Only the default root entry tightens its startup quality bar. Explicit
+      // auth policies and full config snapshots keep timeout/transient fallbacks,
+      // and an unavailable/expired pool keeps the old unfiltered behavior so a
+      // first boot cannot serve an empty config.
+      const qualityHealth = getQualityPoolHealth(qualityPool);
+      const rootStrictHealthy = !authCode
+        && (qualityHealth.state === 'fresh' || qualityHealth.state === 'stale')
+        && startupQualityOrder.size > 0;
       // Category selection may have regrouped sites by source type. Restore the
       // global quality-pool order before spending the startup budget.
       const byStartupQuality = (sites: TVBoxSite[]): TVBoxSite[] => {
@@ -1250,6 +1254,7 @@ export function createApp(deps: AppDeps): Hono {
           && site.quickSearch !== 0
           && !pinnedKeys.has(site.key)
           && !(site.type === 3 && isRemoteType3Plugin(site))
+          && (!rootStrictHealthy || serverVerifiedKeys.has(site.key))
         )),
       );
       const allowedOrdinaryQuickKeys = new Set(
@@ -1290,6 +1295,18 @@ export function createApp(deps: AppDeps): Hono {
         }
         return true;
       });
+      if (rootStrictHealthy && startupSites.length === 0) {
+        const temporaryFailureKeys = new Set((qualityPool?.entries || [])
+          .filter((entry) => entry.grade === 'transient' || entry.grade === 'timeout')
+          .map((entry) => entry.key));
+        // A platform-wide probe failure must not erase the root config. Keep
+        // only a few ordinary fallbacks and avoid automatic quick searches.
+        startupSites = byStartupQuality(sitesWithOriginalQuickSearch.filter((site) => (
+          (site.type === 0 || site.type === 1)
+          && site.searchable === 1
+          && temporaryFailureKeys.has(site.key)
+        ))).slice(0, 3).map((site) => ({ ...site, quickSearch: 0 }));
+      }
     }
 
     parsed.sites = startupSites;
@@ -1480,6 +1497,14 @@ export function createApp(deps: AppDeps): Hono {
     }
   }
 
+  async function configRevision(): Promise<string> {
+    try {
+      return (await storage.get(KV_LAST_UPDATE)) || '';
+    } catch {
+      return '';
+    }
+  }
+
   // ─── 主配置 ────────────────────────────────────────────
   async function respondStartupConfig(c: any, filename?: string): Promise<Response> {
     await prefetchClientContextStorage();
@@ -1500,7 +1525,12 @@ export function createApp(deps: AppDeps): Hono {
     };
     if (filename) headers['Content-Disposition'] = `attachment; filename="${filename}"`;
 
-    const cacheKey = configResponseCacheKey('startup', ctx.rootBaseUrl, ctx.authPrefix);
+    const cacheKey = configResponseCacheKey(
+      'startup',
+      ctx.rootBaseUrl,
+      ctx.authPrefix,
+      await configRevision(),
+    );
     const cachedResponse = storage.getCachedResponse(cacheKey);
     if (cachedResponse !== null) {
       if (cachedResponse.stale) {
@@ -1694,7 +1724,12 @@ export function createApp(deps: AppDeps): Hono {
         'Access-Control-Allow-Origin': '*',
         'Content-Disposition': 'attachment; filename="tvbox-config-full.json"',
       };
-      const cacheKey = configResponseCacheKey('full', ctx.rootBaseUrl, ctx.authPrefix);
+      const cacheKey = configResponseCacheKey(
+        'full',
+        ctx.rootBaseUrl,
+        ctx.authPrefix,
+        await configRevision(),
+      );
       const cachedResponse = storage.getCachedResponse(cacheKey);
       if (cachedResponse !== null) {
         if (cachedResponse.stale) {
@@ -1999,7 +2034,7 @@ export function createApp(deps: AppDeps): Hono {
   });
 
   // ─── Fetch 代理端点（仅 CF 版，供本地 Docker 中转请求）──
-  if (config.workerBaseUrl) {
+  if (config.platform === 'cf') {
     app.get('/fetch-proxy', async (c) => {
       // 认证：adminToken 或 refreshToken
       const auth = c.req.raw.headers.get('Authorization');
@@ -2462,14 +2497,7 @@ export function createApp(deps: AppDeps): Hono {
       const message = err instanceof Error ? err.message : String(err);
       await updateQualityStatus(storage, { state: 'error', error: message, finishedAt: new Date().toISOString() });
     });
-    let hasCtx = false;
-    try {
-      if (c.executionCtx) hasCtx = true;
-    } catch {
-      // Hono throws when accessed outside a Worker runtime.
-    }
-    if (hasCtx) c.executionCtx.waitUntil(task);
-    else void task;
+    scheduleBackgroundTask(c, task);
     return c.json({
       success: true,
       mode: resuming ? (status.mode || mode) : mode,
@@ -2596,8 +2624,8 @@ export function createApp(deps: AppDeps): Hono {
     }
   });
 
-  // ─── MacCMS API 代理（CF 版 + 本地版）──────────────────────
-  if (config.workerBaseUrl || config.localBaseUrl) {
+  // ─── MacCMS API 代理（CF + Node）────────────────────────
+  {
     const handleMacCMSApi = async (c: any) => {
       const baseUrl = await resolveBaseUrl(c);
       if (baseUrl instanceof Response) return baseUrl;
@@ -2617,10 +2645,10 @@ export function createApp(deps: AppDeps): Hono {
       const reqUrl = new URL(c.req.url);
       reqUrl.searchParams.forEach((v, k) => targetUrl.searchParams.set(k, v));
 
-      // 构造候选请求链：本地模式下优先走 edge（Vercel → CF），兜底直连
+      // 构造候选请求链：Node 优先走 edge（Vercel → CF），兜底直连
       const attempts: { label: string; url: string; headers: Record<string, string> }[] = [];
 
-      if (!config.workerBaseUrl) {
+      if (config.platform === 'node') {
         const edgeRaw = await storage.get(KV_EDGE_PROXIES);
         if (edgeRaw) {
           const edge: EdgeProxyConfig = JSON.parse(edgeRaw);
@@ -2675,7 +2703,7 @@ export function createApp(deps: AppDeps): Hono {
   }
 
   // ─── JAR 代理 ─────────────────────────────────────────
-  if (config.workerBaseUrl) {
+  if (config.platform === 'cf') {
     // CF 版：用 CF Cache + KV 二进制缓存
     const failureScope = jarFailureScope(config);
     const handleCfJar = async (c: any) => {
@@ -2694,7 +2722,25 @@ export function createApp(deps: AppDeps): Hono {
       if (cached) {
         if (cached.headers.get('X-TVBox-Jar-Validated') === '1') {
           clearJarFailure(failureScope, key);
-          scheduleBackgroundTask(c, markJarReady(storage, key).catch(() => {}));
+          const cachedCopy = cached.clone();
+          scheduleBackgroundTask(
+            c,
+            (async () => {
+              // 命中已验证缓存也要补齐 KV 二进制，保证后续边缘未命中/预取校验
+              // 时仍有持久化副本，而不是只留下 ready 标记。
+              const existing = await storage.get(`${KV_JAR_BIN_PREFIX}${key}`);
+              if (!existing) {
+                const bytes = new Uint8Array(await cachedCopy.arrayBuffer());
+                const validation = validateJarBytes(bytes, expectedMd5);
+                if (!validation.valid) {
+                  await removeJarReady(storage, key).catch(() => {});
+                  return;
+                }
+                await storage.put(`${KV_JAR_BIN_PREFIX}${key}`, uint8ArrayToBase64(bytes));
+              }
+              await markJarReady(storage, key);
+            })().catch(() => {}),
+          );
           return cached;
         }
         const cachedBytes = new Uint8Array(await cached.arrayBuffer());
@@ -2709,12 +2755,16 @@ export function createApp(deps: AppDeps): Hono {
               'X-TVBox-Jar-Validated': '1',
             },
           });
+          const cacheCopy = response.clone();
           scheduleBackgroundTask(
             c,
-            Promise.all([
-              cache.put(cacheKey, response.clone()),
-              markJarReady(storage, key),
-            ]).then(() => undefined),
+            (async () => {
+              await storage.put(`${KV_JAR_BIN_PREFIX}${key}`, uint8ArrayToBase64(cachedBytes));
+              await Promise.all([
+                cache.put(cacheKey, cacheCopy),
+                markJarReady(storage, key),
+              ]);
+            })().catch(() => {}),
           );
           return response;
         }
@@ -2740,12 +2790,13 @@ export function createApp(deps: AppDeps): Hono {
           if (validation.valid) {
             clearJarFailure(failureScope, key);
             const response = new Response(binary, { headers: binaryHeaders });
+            const cacheCopy = response.clone();
             scheduleBackgroundTask(
               c,
               Promise.all([
-                cache.put(cacheKey, response.clone()),
+                cache.put(cacheKey, cacheCopy),
                 markJarReady(storage, key),
-              ]).then(() => undefined),
+              ]).then(() => undefined).catch(() => {}),
             );
             return response;
           }
@@ -2783,12 +2834,17 @@ export function createApp(deps: AppDeps): Hono {
           if (validation.valid) {
             clearJarFailure(failureScope, key);
             const response = new Response(binary, { headers: binaryHeaders });
+            const cacheCopy = response.clone();
             scheduleBackgroundTask(
               c,
-              Promise.all([
-                cache.put(cacheKey, response.clone()),
-                markJarReady(storage, key),
-              ]).then(() => undefined),
+              (async () => {
+                // 必须先持久化二进制再标记 ready，避免 ready 索引指向空数据。
+                await storage.put(`${KV_JAR_BIN_PREFIX}${key}`, uint8ArrayToBase64(binary));
+                await Promise.all([
+                  cache.put(cacheKey, cacheCopy),
+                  markJarReady(storage, key),
+                ]);
+              })().catch(() => {}),
             );
             return response;
           }
@@ -2808,7 +2864,7 @@ export function createApp(deps: AppDeps): Hono {
     };
     app.get('/jar/:key', handleCfJar);
     app.get('/auth/:code/jar/:key', handleCfJar);
-  } else if (config.localBaseUrl) {
+  } else {
     const failureScope = jarFailureScope(config);
     // Node.js 版：文件缓存。回源必须先完整读取并校验 ZIP/MD5，
     // 校验通过后原子写盘再返回，坏包不会污染缓存或下发给客户端。
@@ -2938,12 +2994,18 @@ export function createApp(deps: AppDeps): Hono {
           const validation = validateJarBytes(bytes, expectedMd5);
           if (validation.valid) {
             clearJarFailure(failureScope, key);
+            let persisted = false;
             try {
               writeJarCacheAtomically(cachePath, bytes);
+              persisted = true;
             } catch (error: unknown) {
               console.log(`[jar-proxy] Cache write error for ${key}: ${error instanceof Error ? error.message : error}`);
             }
-            void markJarReady(storage, key).catch(() => {});
+            // 写盘失败时仍可把已验证字节返回客户端，但不能标记 ready，
+            // 否则后续预取会误以为本地已有可用文件而跳过。
+            if (persisted) {
+              void markJarReady(storage, key).catch(() => {});
+            }
             console.log('[jar-proxy] Cached ' + key + '.jar (' + (bytes.byteLength / 1024).toFixed(1) + ' KB)');
             return new Response(bytes, { headers: cacheHeaders });
           }
@@ -2994,7 +3056,7 @@ export function createApp(deps: AppDeps): Hono {
       if (authResolved.response) return authResolved.response;
       const authContext = authResolved.context!;
       const key = c.req.param('key');
-      const isCfRuntime = !!config.workerBaseUrl && typeof caches !== 'undefined';
+      const isCfRuntime = config.platform === 'cf' && typeof caches !== 'undefined';
       const cache = isCfRuntime ? (caches as any).default as Cache : null;
       // Keep cache version independent of client auth prefixes; cache the root form only.
       // Cache keys include the manifest revision so a source that becomes blocked or
@@ -3028,7 +3090,7 @@ export function createApp(deps: AppDeps): Hono {
         const headers = new Headers(cached.headers);
         headers.delete('content-length');
         headers.delete('content-encoding');
-        headers.set('Cache-Control', 'no-store');
+        headers.set('Cache-Control', 'public, max-age=60, stale-while-revalidate=300');
         headers.set('X-Live-Source-Cache', 'hit');
         // 缓存内容始终是已筛选文本；鉴权前缀只在返回客户端的最后一步添加。
         return new Response(applyAuthPrefixToProxyUrls(cachedText, authContext), { status: 200, headers });
@@ -3084,7 +3146,7 @@ export function createApp(deps: AppDeps): Hono {
               'X-Live-Source-State': 'unverified',
             },
           });
-          c.executionCtx.waitUntil(cache.put(cacheKey, cacheableEmpty));
+          scheduleBackgroundTask(c, cache.put(cacheKey, cacheableEmpty));
         }
         return emptyLiveSourceResponse('unverified', {
           'X-Live-Source-Filtered': '1',
@@ -3105,10 +3167,10 @@ export function createApp(deps: AppDeps): Hono {
         },
       });
       if (cache && cacheKey) {
-        c.executionCtx.waitUntil(cache.put(cacheKey, cacheable.clone()));
+        scheduleBackgroundTask(c, cache.put(cacheKey, cacheable.clone()));
       }
       const headers = new Headers(cacheable.headers);
-      headers.set('Cache-Control', 'no-store');
+      headers.set('Cache-Control', 'public, max-age=60, stale-while-revalidate=300');
       headers.set('X-Live-Source-Cache', 'miss');
       return new Response(applyAuthPrefixToProxyUrls(verifiedText, authContext), {
         status: 200,
@@ -3120,8 +3182,8 @@ export function createApp(deps: AppDeps): Hono {
     app.get('/auth/:code/live/:key', handleLiveSource);
     app.get('/auth/:code/lives/:key', handleLiveSource);
   }
-  // ─── 图片代理（仅 CF 版）──────────────────────────────
-  if (config.workerBaseUrl) {
+  // ─── 图片代理（CF 使用 Cache API，Node 直接回源）─────────
+  {
     app.get('/img/*', async (c) => {
       // 从完整 URL 中提取原始图片地址（/img/ 之后的所有内容，含 query string）
       const fullUrl = c.req.url;
@@ -3133,10 +3195,12 @@ export function createApp(deps: AppDeps): Hono {
         return c.json({ error: 'Invalid image URL' }, 400);
       }
 
-      // 1. 查 CF Cache
-      const cache = (caches as any).default as Cache;
-      const cacheKey = new Request(c.req.url);
-      const cached = await cache.match(cacheKey);
+      // 1. 查 CF Cache（仅 CF 运行时）
+      const cache = config.platform === 'cf' && typeof caches !== 'undefined'
+        ? (caches as any).default as Cache
+        : null;
+      const cacheKey = cache ? new Request(c.req.url) : null;
+      const cached = cacheKey ? await cache!.match(cacheKey) : undefined;
       if (cached) return cached;
 
       // 2. 回源拉取
@@ -3159,7 +3223,9 @@ export function createApp(deps: AppDeps): Hono {
           },
         });
 
-        c.executionCtx.waitUntil(cache.put(cacheKey, response.clone()));
+        if (cache && cacheKey) {
+          scheduleBackgroundTask(c, cache.put(cacheKey, response.clone()));
+        }
         return response;
       } catch (error: unknown) {
         const msg = error instanceof Error ? error.message : String(error);
@@ -4442,25 +4508,26 @@ export function createApp(deps: AppDeps): Hono {
       // 不能让“调度 Promise 已创建”冒充“任务已真正启动”。
       const result = await triggerRefresh();
       const normalized: AggregationTriggerResult = result ?? {
-        started: true,
+        started: false,
         running: false,
-        completed: true,
-        message: 'Refresh completed',
+        completed: false,
+        status: 'error',
+        message: 'Refresh trigger returned no result',
       };
-      if (normalized.skipped) {
+      if (normalized.status === 'skipped' || normalized.skipped) {
         return c.json({
           success: false,
           ...normalized,
           error: normalized.message || 'Aggregation is already running',
         }, 409);
       }
-      if (normalized.started && normalized.running) {
+      if (normalized.status === 'running' || (normalized.started && normalized.running)) {
         return c.json({
           success: true,
           ...normalized,
         }, 202);
       }
-      if (normalized.completed) {
+      if (normalized.status === 'completed' || normalized.completed) {
         return c.json({
           success: true,
           ...normalized,
@@ -4662,7 +4729,7 @@ export function createApp(deps: AppDeps): Hono {
     const source = await lookupLiveSource(key, storage);
     if (!source) return c.json({ error: 'Unknown live source key' }, 404);
     const channelSpeedMap = await loadChannelSpeedMap(storage);
-    const isCfRuntime = !!config.workerBaseUrl && typeof caches !== 'undefined';
+    const isCfRuntime = config.platform === 'cf' && typeof caches !== 'undefined';
     const result = await filterLivesBySourceDetailed(
       [{ name: source.name || '直播源', url: source.url, ua: source.ua, header: source.header }],
       isCfRuntime ? 4500 : 8000,

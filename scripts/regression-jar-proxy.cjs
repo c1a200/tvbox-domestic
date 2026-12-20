@@ -147,6 +147,7 @@ class MemoryStorage {
   const fetchedUrls = [];
   const emptyZip = new Uint8Array(22);
   emptyZip.set([0x50, 0x4b, 0x05, 0x06]);
+  prefetchStore.data.set('jar_bin:ready-key', Buffer.from(emptyZip).toString('base64'));
   const originalFetch = global.fetch;
   global.fetch = async (url) => {
     fetchedUrls.push(String(url));
@@ -196,6 +197,113 @@ class MemoryStorage {
   assert(!rejectedReady.keys.includes('bad-zip')
     && !rejectedReady.keys.includes('ffffffffffffffffffffffffffffffff'),
     'rejected JAR payloads must never enter the ready index');
+
+  // 伪 ready 与损坏二进制应被批量清理并重新拉取，不能永久挡住新预取。
+  const staleReadyStore = new MemoryStorage({
+    jar_ready_index: JSON.stringify({
+      version: 'ready-v1',
+      updatedAt: '2026-12-17T00:00:00.000Z',
+      keys: ['fake-ready', 'corrupt-ready', 'good-ready'],
+    }),
+    'jar_bin:corrupt-ready': Buffer.from([1, 2, 3]).toString('base64'),
+    'jar_bin:good-ready': Buffer.from(emptyZip).toString('base64'),
+  });
+  const staleFetched = [];
+  global.fetch = async (url) => {
+    staleFetched.push(String(url));
+    return new Response(emptyZip, { status: 200 });
+  };
+  try {
+    await prefetchJarBinaries(staleReadyStore, [
+      { key: 'fake-ready', url: 'https://origin.example/fake-ready.jar' },
+      { key: 'corrupt-ready', url: 'https://origin.example/corrupt-ready.jar' },
+      { key: 'good-ready', url: 'https://origin.example/good-ready.jar' },
+    ], { concurrency: 1 });
+  } finally {
+    global.fetch = originalFetch;
+  }
+  assert(staleFetched.sort().join(',') === [
+    'https://origin.example/corrupt-ready.jar',
+    'https://origin.example/fake-ready.jar',
+  ].sort().join(','),
+    'prefetch must re-fetch fake or corrupt ready entries and skip valid ones; got ' + staleFetched.join(','));
+  const staleReadyIndex = JSON.parse(await staleReadyStore.get('jar_ready_index'));
+  assert(['fake-ready', 'corrupt-ready', 'good-ready'].every((key) => staleReadyIndex.keys.includes(key)),
+    're-fetched entries must return to the ready index after persistence');
+
+  const cleanupStore = new MemoryStorage({
+    jar_ready_index: JSON.stringify({
+      version: 'ready-v1',
+      updatedAt: '2026-12-17T00:00:00.000Z',
+      keys: ['missing-bin', 'corrupt-bin', 'valid-bin'],
+    }),
+    'jar_bin:corrupt-bin': Buffer.from([9, 9, 9]).toString('base64'),
+    'jar_bin:valid-bin': Buffer.from(emptyZip).toString('base64'),
+  });
+  await prefetchJarBinaries(cleanupStore, [
+    { key: 'missing-bin' },
+    { key: 'corrupt-bin' },
+    { key: 'valid-bin' },
+  ]);
+  const cleanupIndex = JSON.parse(await cleanupStore.get('jar_ready_index'));
+  assert(!cleanupIndex.keys.includes('missing-bin') && !cleanupIndex.keys.includes('corrupt-bin'),
+    'stale ready markers without a valid binary must be removed');
+  assert(cleanupIndex.keys.includes('valid-bin'),
+    'valid ready binary must be preserved during cleanup');
+
+  const retryStore = new MemoryStorage();
+  let retryAttempts = 0;
+  global.fetch = async () => {
+    retryAttempts++;
+    if (retryAttempts === 1) return new Response('busy', { status: 503 });
+    return new Response(emptyZip, { status: 200 });
+  };
+  try {
+    await prefetchJarBinaries(retryStore, [
+      { key: 'retry-5xx', url: 'https://origin.example/retry-5xx.jar' },
+    ], { concurrency: 1 });
+  } finally {
+    global.fetch = originalFetch;
+  }
+  assert(retryAttempts === 2, 'prefetch must retry a transient 5xx once; attempts=' + retryAttempts);
+  assert(await retryStore.get('jar_bin:retry-5xx') !== null,
+    'a successful retry must persist the JAR binary');
+
+  let networkAttempts = 0;
+  global.fetch = async () => {
+    networkAttempts++;
+    if (networkAttempts === 1) throw new TypeError('fetch failed');
+    return new Response(emptyZip, { status: 200 });
+  };
+  try {
+    await prefetchJarBinaries(retryStore, [
+      { key: 'retry-network', url: 'https://origin.example/retry-network.jar' },
+    ], { concurrency: 1 });
+  } finally {
+    global.fetch = originalFetch;
+  }
+  assert(networkAttempts === 2, 'prefetch must retry a transient network error once; attempts=' + networkAttempts);
+  assert(await retryStore.get('jar_bin:retry-network') !== null,
+    'a successful network retry must persist the JAR binary');
+
+  const orderStore = new MemoryStorage();
+  const putKeys = [];
+  const originalPut = orderStore.put.bind(orderStore);
+  orderStore.put = async (key, value) => {
+    putKeys.push(key);
+    return originalPut(key, value);
+  };
+  global.fetch = async () => new Response(emptyZip, { status: 200 });
+  try {
+    await prefetchJarBinaries(orderStore, [
+      { key: 'order-key', url: 'https://origin.example/order-key.jar' },
+    ], { concurrency: 1 });
+  } finally {
+    global.fetch = originalFetch;
+  }
+  assert(putKeys.indexOf('jar_bin:order-key') >= 0
+    && putKeys.indexOf('jar_bin:order-key') < putKeys.indexOf('jar_ready_index'),
+    'binary persistence must happen before the ready index write; order=' + putKeys.join(','));
 
   console.log('regression: JAR proxy recovery checks passed');
 })().catch((error) => {

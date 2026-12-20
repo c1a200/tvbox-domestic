@@ -31,6 +31,10 @@ const AGG_PHASE_PATTERNS: Array<[RegExp, string]> = [
   [/^Step 6\.5:/, 'live-merge'],
   [/^Step 6\.8:/, 'group-order'],
   [/^Step 6\.9:/, 'config-center'],
+  [/^parse-health-processed/, 'parse-health'],
+  [/^jar-prefetch-scheduled/, 'jar-prefetch'],
+  [/^search-quota/, 'search-quota'],
+  [/^quality-grading/, 'quality-grading'],
   [/^Step 7:/, 'jar-rewrite'],
   [/^done /, 'persist'],
 ];

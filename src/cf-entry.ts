@@ -11,12 +11,6 @@ import { loadLivePrepareInputs } from './core/live-inputs';
 import { repairLiveProxyTextReadiness } from './core/live-source';
 import { rebuildLiveOutput } from './core/live-output';
 import { serveConfigWithEdgeCache } from './core/config-edge-cache';
-import {
-  handleRenderEdgeRequest,
-  isRenderEdgeRequest,
-  warmRenderUpstream,
-  warmTvgateUpstream,
-} from './core/render-edge-proxy';
 import { DEFAULT_SPEED_TIMEOUT_MS, DEFAULT_SITE_TIMEOUT_MS, DEFAULT_FETCH_TIMEOUT_MS, DEFAULT_SPEED_TEST_CONCURRENCY, DEFAULT_SPEED_TEST_BUDGET_MS, KV_CRON_INTERVAL, KV_CRON_TIME, KV_LAST_UPDATE, KV_AGGREGATION_STATUS, KV_MERGED_CONFIG, DEFAULT_CRON_INTERVAL, DEFAULT_CRON_TIME, normalizeCronTime } from './core/config';
 import { currentAggregationPhase } from './core/logger';
 import {
@@ -41,7 +35,6 @@ interface CfEnv {
   FETCH_TIMEOUT_MS?: string;
   SPEED_TEST_CONCURRENCY?: string;
   SPEED_TEST_BUDGET_MS?: string;
-  WORKER_BASE_URL?: string;
   QUALITY_TIMEZONE?: string;
 }
 
@@ -75,6 +68,8 @@ function triggerLiveRebuildDeduped(storage: Storage, reason = 'request-recovery'
 
 function buildConfig(env: CfEnv): AppConfig {
   return {
+    platform: 'cf',
+    baseUrlMode: 'request',
     adminToken: env.ADMIN_TOKEN,
     refreshToken: env.REFRESH_TOKEN,
     speedTimeoutMs: parseInt(env.SPEED_TIMEOUT_MS || '') || DEFAULT_SPEED_TIMEOUT_MS,
@@ -82,13 +77,11 @@ function buildConfig(env: CfEnv): AppConfig {
     fetchTimeoutMs: parseInt(env.FETCH_TIMEOUT_MS || '') || DEFAULT_FETCH_TIMEOUT_MS,
     speedTestConcurrency: parseInt(env.SPEED_TEST_CONCURRENCY || '') || DEFAULT_SPEED_TEST_CONCURRENCY,
     speedTestBudgetMs: parseInt(env.SPEED_TEST_BUDGET_MS || '') || DEFAULT_SPEED_TEST_BUDGET_MS,
-    workerBaseUrl: env.WORKER_BASE_URL || undefined,
     qualityTimezone: env.QUALITY_TIMEZONE || 'Asia/Shanghai',
   };
 }
 
 const QUALITY_CHUNK_SIZE = 40;
-const RENDER_SERVICE_WARMUP_CRON = '*/5 * * * *';
 
 function zonedDateTimeParts(date: Date, timezone: string): { year: number; month: number; day: number; hour: number; minute: number } {
   const formatter = new Intl.DateTimeFormat('en-CA', {
@@ -127,11 +120,39 @@ function cronTimeMinutes(value: string): number {
  * Worker 实例内的实时状态。KV 负责跨实例/冷启动恢复，内存状态负责轮询时
  * 及时展示 phase，避免每次状态查询都读 KV、消耗额度。
  */
-const liveAggregationStatus = new Map<string, AggregationTriggerResult>();
-const AGGREGATION_STALE_MS = 20 * 60 * 1000;
+const liveAggregationStatus = new Map<string, AggregationStatusResult>();
+const AGGREGATION_STALE_MS = 8 * 60 * 1000;
+const AGGREGATION_HEARTBEAT_MS = 30 * 1000;
 
 function aggregationStatusKey(storage: Storage): string {
   return KV_AGGREGATION_STATUS;
+}
+
+function statusActivityMs(status: AggregationTriggerResult): number {
+  const raw = status.updatedAt || status.startedAt;
+  return raw ? Date.parse(raw) : Number.NaN;
+}
+
+function refreshStatusElapsed(status: AggregationStatusResult, now = Date.now()): void {
+  const startedAt = status.startedAt ? Date.parse(status.startedAt) : Number.NaN;
+  if (Number.isFinite(startedAt)) {
+    status.elapsedMs = Math.max(0, now - startedAt);
+  }
+}
+
+function staleAggregationStatus(status: AggregationStatusResult, now: number): AggregationStatusResult {
+  const { lastResult: _previousLastResult, ...trigger } = status;
+  const stale: AggregationTriggerResult = {
+    ...trigger,
+    running: false,
+    completed: false,
+    status: 'error',
+    timedOut: true,
+    updatedAt: new Date(now).toISOString(),
+    phase: 'stale',
+    message: 'Previous aggregation exceeded the stale-run threshold',
+  };
+  return { ...stale, lastResult: stale };
 }
 
 async function writeAggregationStatus(storage: Storage, status: AggregationStatusResult): Promise<void> {
@@ -145,25 +166,41 @@ async function writeAggregationStatus(storage: Storage, status: AggregationStatu
 }
 
 async function readAggregationStatus(storage: Storage): Promise<AggregationStatusResult> {
-  const inMemory = liveAggregationStatus.get(aggregationStatusKey(storage));
+  const key = aggregationStatusKey(storage);
+  const inMemory = liveAggregationStatus.get(key);
   if (inMemory) {
+    const now = Date.now();
     const startedAt = inMemory.startedAt ? Date.parse(inMemory.startedAt) : Number.NaN;
-    if (inMemory.running && Number.isFinite(startedAt)) {
-      inMemory.elapsedMs = Math.max(0, Date.now() - startedAt);
-    }
-    const phase = inMemory.running ? currentAggregationPhase() : null;
-    if (phase && phase.updatedAt > startedAt && phase.phase !== inMemory.phase) {
-      inMemory.phase = phase.phase;
-      inMemory.message = `Aggregation is running (phase: ${phase.phase})`;
-    }
     if (inMemory.running) {
-      liveAggregationStatus.set(aggregationStatusKey(storage), inMemory);
+      if (Number.isFinite(startedAt)) {
+        inMemory.elapsedMs = Math.max(0, now - startedAt);
+      }
+      const phase = currentAggregationPhase();
+      if (phase.updatedAt > startedAt && phase.phase !== inMemory.phase) {
+        inMemory.phase = phase.phase;
+        inMemory.message = `Aggregation is running (phase: ${phase.phase})`;
+      }
+      const activityAt = statusActivityMs(inMemory);
+      if (
+        Number.isFinite(startedAt)
+        && (!Number.isFinite(activityAt) || now - activityAt >= AGGREGATION_STALE_MS)
+      ) {
+        const stale = staleAggregationStatus(inMemory as AggregationStatusResult, now);
+        liveAggregationStatus.set(key, stale);
+        try {
+          await storage.put(key, JSON.stringify(stale));
+        } catch {
+          // 状态落盘失败不影响返回清理后的状态。
+        }
+        return { ...stale };
+      }
+      liveAggregationStatus.set(key, inMemory);
     }
     return { ...inMemory };
   }
 
   try {
-    const raw = await storage.get(aggregationStatusKey(storage));
+    const raw = await storage.get(key);
     if (!raw) {
       return {
         started: false,
@@ -174,6 +211,22 @@ async function readAggregationStatus(storage: Storage): Promise<AggregationStatu
       };
     }
     const persisted = JSON.parse(raw) as AggregationStatusResult;
+    const now = Date.now();
+    refreshStatusElapsed(persisted, now);
+    if (persisted.running) {
+      const activityAt = statusActivityMs(persisted);
+      if (!Number.isFinite(activityAt) || now - activityAt >= AGGREGATION_STALE_MS) {
+        const stale = staleAggregationStatus(persisted, now);
+        liveAggregationStatus.set(key, stale);
+        try {
+          await storage.put(key, JSON.stringify(stale));
+        } catch {
+          // 状态落盘失败不影响返回清理后的状态。
+        }
+        return { ...stale };
+      }
+      liveAggregationStatus.set(key, persisted);
+    }
     return persisted;
   } catch (error) {
     console.warn('[aggregation] Failed to read status:', error instanceof Error ? error.message : String(error));
@@ -195,17 +248,25 @@ async function runAggregationTracked(
 ): Promise<void> {
   const previous = await readAggregationStatus(storage);
   const previousStartedAt = previous.startedAt ? Date.parse(previous.startedAt) : Number.NaN;
-  const previousAgeMs = Number.isFinite(previousStartedAt) ? Date.now() - previousStartedAt : Number.POSITIVE_INFINITY;
-  if (previous.running && previousAgeMs >= 0 && previousAgeMs < AGGREGATION_STALE_MS) {
+  const previousElapsedMs = Number.isFinite(previousStartedAt)
+    ? Math.max(0, Date.now() - previousStartedAt)
+    : undefined;
+  const previousActivityAt = statusActivityMs(previous);
+  const previousActivityAgeMs = Number.isFinite(previousActivityAt)
+    ? Date.now() - previousActivityAt
+    : Number.POSITIVE_INFINITY;
+  if (previous.running && previousActivityAgeMs >= 0 && previousActivityAgeMs < AGGREGATION_STALE_MS) {
     const skipped: AggregationTriggerResult = {
       started: false,
       running: true,
       completed: false,
+      status: 'skipped',
       skipped: true,
       runId: previous.runId,
       startedAt: previous.startedAt,
+      updatedAt: new Date().toISOString(),
       phase: previous.phase,
-      elapsedMs: previousAgeMs,
+      elapsedMs: previousElapsedMs,
       message: 'Aggregation is already running',
     };
     console.log('[aggregation] Already running, skipping duplicate start');
@@ -213,14 +274,17 @@ async function runAggregationTracked(
     return;
   }
 
-  const runId = new Date().toISOString();
-  const startedAt = new Date().toISOString();
+  const runStartedAtMs = Date.now();
+  const runId = new Date(runStartedAtMs).toISOString();
+  const startedAt = runId;
   const runningStatus: AggregationTriggerResult = {
     started: true,
     running: true,
     completed: false,
+    status: 'running',
     runId,
     startedAt,
+    updatedAt: startedAt,
     phase: 'starting',
     elapsedMs: 0,
     message: 'Aggregation is running (phase: starting)',
@@ -230,11 +294,13 @@ async function runAggregationTracked(
       started: true,
       running: false,
       completed: false,
+      status: 'error',
       timedOut: true,
       runId: previous.runId,
       startedAt: previous.startedAt,
+      updatedAt: new Date().toISOString(),
       phase: previous.phase,
-      elapsedMs: previousAgeMs,
+      elapsedMs: previousElapsedMs,
       message: 'Previous aggregation exceeded the stale-run threshold; retrying',
     };
     await writeAggregationStatus(storage, { ...stale, lastResult: stale });
@@ -243,18 +309,58 @@ async function runAggregationTracked(
   await writeAggregationStatus(storage, runningStatus);
   onStart?.(runningStatus);
 
+  const statusKey = aggregationStatusKey(storage);
+  const heartbeat = setInterval(() => {
+    const now = Date.now();
+    const phase = currentAggregationPhase();
+    const live: AggregationStatusResult = {
+      started: true,
+      running: true,
+      completed: false,
+      status: 'running',
+      runId,
+      startedAt,
+      updatedAt: new Date(now).toISOString(),
+      phase: phase.phase || 'running',
+      elapsedMs: now - runStartedAtMs,
+      message: `Aggregation is running (phase: ${phase.phase || 'running'})`,
+      lastResult: liveAggregationStatus.get(statusKey)?.lastResult ?? null,
+    };
+    void writeAggregationStatus(storage, live);
+  }, AGGREGATION_HEARTBEAT_MS);
+
   try {
-    await runAggregation(storage, config, {
+    const result = await runAggregation(storage, config, {
       waitUntil: (task) => ctx.waitUntil(task),
     });
+    if (result.status === 'skipped') {
+      const skipped: AggregationTriggerResult = {
+        started: true,
+        running: false,
+        completed: false,
+        status: 'skipped',
+        skipped: true,
+        runId,
+        startedAt,
+        updatedAt: new Date().toISOString(),
+        phase: 'skipped',
+        elapsedMs: Date.now() - runStartedAtMs,
+        message: `Refresh skipped (${result.reason})`,
+      };
+      await writeAggregationStatus(storage, { ...skipped, lastResult: skipped });
+      console.log(`[aggregation] Skipped (${result.reason}) in ${skipped.elapsedMs}ms`);
+      return;
+    }
     const completed: AggregationTriggerResult = {
       started: true,
       running: false,
       completed: true,
+      status: 'completed',
       runId,
       startedAt,
+      updatedAt: new Date().toISOString(),
       phase: 'completed',
-      elapsedMs: Date.now() - Date.parse(startedAt),
+      elapsedMs: Date.now() - runStartedAtMs,
       message: 'Refresh completed',
     };
     await writeAggregationStatus(storage, { ...completed, lastResult: completed });
@@ -265,14 +371,18 @@ async function runAggregationTracked(
       started: true,
       running: false,
       completed: false,
+      status: 'error',
       runId,
       startedAt,
+      updatedAt: new Date().toISOString(),
       phase: currentAggregationPhase().phase || 'failed',
-      elapsedMs: Date.now() - Date.parse(startedAt),
+      elapsedMs: Date.now() - runStartedAtMs,
       message,
     };
     await writeAggregationStatus(storage, { ...failed, lastResult: failed });
     console.error(`[aggregation] Background task failed: ${message}`);
+  } finally {
+    clearInterval(heartbeat);
   }
 }
 
@@ -321,70 +431,60 @@ async function runQualityChunkWithStatus(storage: Storage, requestedMode?: Searc
 }
 export default {
   async fetch(request: Request, env: CfEnv, ctx: ExecutionContext): Promise<Response> {
-    if (isRenderEdgeRequest(request)) {
-      return handleRenderEdgeRequest(request, ctx);
-    }
-
-    const storage = createCachedStorage(env);
-    const config = buildConfig(env);
-
-    const app = createApp({
-      // 启动握手：返回值只代表运行状态已落盘；真实聚合任务单独交给 waitUntil 保活。
-      triggerRefresh: () => {
-        let resolveStart!: (result: AggregationTriggerResult) => void;
-        let startSettled = false;
-        const startSignal = new Promise<AggregationTriggerResult>((resolve) => {
-          resolveStart = resolve;
-        });
-        const settleStart = (result: AggregationTriggerResult) => {
-          if (startSettled) return;
-          startSettled = true;
-          resolveStart(result);
-        };
-        const task = runAggregationTracked(storage, config, ctx, settleStart)
-          .catch((error: unknown) => {
-            const message = error instanceof Error ? error.message : String(error);
-            settleStart({ started: false, running: false, completed: false, message });
-            console.error('[aggregation] Startup task failed:' , message);
+    let app: ReturnType<typeof createApp> | null = null;
+    function getApp(): ReturnType<typeof createApp> {
+      if (app) return app;
+      const storage = createCachedStorage(env);
+      const config = buildConfig(env);
+      app = createApp({
+        // 启动握手：返回值只代表运行状态已落盘；真实聚合任务单独交给 waitUntil 保活。
+        triggerRefresh: () => {
+          let resolveStart!: (result: AggregationTriggerResult) => void;
+          let startSettled = false;
+          const startSignal = new Promise<AggregationTriggerResult>((resolve) => {
+            resolveStart = resolve;
           });
-        ctx.waitUntil(task);
-        return startSignal;
-      },
-      storage,
-      config,
-      triggerLivePrepare: (options) => runLivePrepareChunk(storage, {
-        batchSize: options?.batchSize ?? 8,
-        timeoutMs: options?.timeoutMs ?? 6000,
-        concurrency: options?.concurrency ?? 3,
-        forceNewRound: options?.forceNewRound === true,
-        deferRebuild: options?.deferRebuild === true,
-        rebuildOnly: options?.rebuildOnly === true,
-      }),
-      triggerLiveRebuild: (reason) => triggerLiveRebuildDeduped(storage, reason),
-      triggerQuality: (mode) => runQualityChunkWithStatus(storage, mode, config.qualityTimezone),
-      isSyncing: () => liveAggregationStatus.get(aggregationStatusKey(storage))?.running === true,
-      aggregationStatus: () => readAggregationStatus(storage),
-    });
+          const settleStart = (result: AggregationTriggerResult) => {
+            if (startSettled) return;
+            startSettled = true;
+            resolveStart(result);
+          };
+          const task = runAggregationTracked(storage, config, ctx, settleStart)
+            .catch((error: unknown) => {
+              const message = error instanceof Error ? error.message : String(error);
+              settleStart({ started: false, running: false, completed: false, status: 'error', message });
+              console.error('[aggregation] Startup task failed:', message);
+            });
+          ctx.waitUntil(task);
+          return startSignal;
+        },
+        storage,
+        config,
+        triggerLivePrepare: (options) => runLivePrepareChunk(storage, {
+          batchSize: options?.batchSize ?? 8,
+          timeoutMs: options?.timeoutMs ?? 6000,
+          concurrency: options?.concurrency ?? 3,
+          forceNewRound: options?.forceNewRound === true,
+          deferRebuild: options?.deferRebuild === true,
+          rebuildOnly: options?.rebuildOnly === true,
+        }),
+        triggerLiveRebuild: (reason) => triggerLiveRebuildDeduped(storage, reason),
+        triggerQuality: (mode) => runQualityChunkWithStatus(storage, mode, config.qualityTimezone),
+        isSyncing: () => liveAggregationStatus.get(aggregationStatusKey(storage))?.running === true,
+        aggregationStatus: () => readAggregationStatus(storage),
+      });
+      return app;
+    }
 
     return serveConfigWithEdgeCache(
       request,
       ctx,
-      (requestOverride = request) => app.fetch(requestOverride, env, ctx),
+      (requestOverride = request) => getApp().fetch(requestOverride, env, ctx),
+      { cacheLiveSourceEntries: true },
     );
   },
 
   async scheduled(event: ScheduledEvent, env: CfEnv, ctx: ExecutionContext): Promise<void> {
-    if (event.cron === RENDER_SERVICE_WARMUP_CRON) {
-      // 主站和网关分别保活，任一服务异常都不能阻断另一个服务的唤醒。
-      const [renderReady, gatewayReady] = await Promise.all([
-        warmRenderUpstream(),
-        warmTvgateUpstream(),
-      ]);
-      if (!renderReady) console.warn('[scheduled] Render origin warmup failed');
-      if (!gatewayReady) console.warn('[scheduled] Render gateway warmup failed');
-      return;
-    }
-
     const storage = createCachedStorage(env);
     const config = buildConfig(env);
 
@@ -440,6 +540,8 @@ export default {
       ctx.waitUntil(runAggregationTracked(storage, config, ctx));
       return;
     }
+    // not-due 分支也会读取并清理过期 running 状态。
+    await readAggregationStatus(storage).catch(() => undefined);
 
     // 聚合未到期时，优先级：直播正文准备 > 搜索质量分级 > 少量直播测速。
     // 未完成正文预构建的直播入口绝不下发，因此必须先补齐直播分片。

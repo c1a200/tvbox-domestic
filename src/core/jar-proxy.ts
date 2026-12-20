@@ -14,7 +14,7 @@ const JAR_URL_INDEX_VERSION = 'jar-url-index-v1';
 const JAR_PREFETCH_CONCURRENCY = 3;
 const JAR_PREFETCH_TIMEOUT_MS = 8000;
 const JAR_PREFETCH_MAX_BYTES = 8 * 1024 * 1024;
-export const JAR_PREFETCH_CF_MAX_ENTRIES = 8;
+export const JAR_PREFETCH_CF_MAX_ENTRIES = 24;
 export const JAR_PREFETCH_NODE_MAX_ENTRIES = 64;
 
 /**
@@ -301,17 +301,25 @@ export async function loadJarReadyKeys(storage: Storage): Promise<Set<string>> {
 
 let readyIndexWriteQueue: Promise<void> = Promise.resolve();
 
-async function updateReadyIndex(storage: Storage, keys: string[]): Promise<void> {
-  const uniqueKeys = [...new Set(keys.filter(Boolean))];
-  if (uniqueKeys.length === 0) return;
+async function updateReadyIndex(
+  storage: Storage,
+  addKeys: string[],
+  removeKeys: string[] = [],
+): Promise<void> {
+  const uniqueAdds = [...new Set(addKeys.filter(Boolean))];
+  const uniqueRemoves = [...new Set(removeKeys.filter(Boolean))];
+  if (uniqueAdds.length === 0 && uniqueRemoves.length === 0) return;
 
   // KV 本身没有原子合并能力。这里用实例内串行队列 + 重新读取合并，
-  // 避免同一实例内并发预取/命中请求互相覆盖；跨实例仍保持只增不减。
+  // 避免同一实例内并发预取/命中请求互相覆盖。
   const run = readyIndexWriteQueue.catch(() => {}).then(async () => {
     const current = parseReadyIndex(await storage.get(KV_JAR_READY_INDEX));
     const merged = new Set(current.keys);
     let changed = false;
-    for (const key of uniqueKeys) {
+    for (const key of uniqueRemoves) {
+      if (merged.delete(key)) changed = true;
+    }
+    for (const key of uniqueAdds) {
       if (!merged.has(key)) {
         merged.add(key);
         changed = true;
@@ -336,42 +344,63 @@ export async function markJarReady(storage: Storage, key: string): Promise<void>
 
 export async function removeJarReady(storage: Storage, key: string): Promise<void> {
   if (!key) return;
-  const run = readyIndexWriteQueue.catch(() => {}).then(async () => {
-    const current = parseReadyIndex(await storage.get(KV_JAR_READY_INDEX));
-    if (!current.keys.includes(key)) return;
-    await storage.put(KV_JAR_READY_INDEX, JSON.stringify({
-      version: JAR_CACHE_READY_VERSION,
-      updatedAt: new Date().toISOString(),
-      keys: current.keys.filter((candidate) => candidate !== key),
-    } satisfies JarReadyIndex));
-  });
-  readyIndexWriteQueue = run.catch(() => {});
-  return run;
+  await updateReadyIndex(storage, [], [key]);
 }
 
 async function fetchJarBytes(url: string): Promise<Uint8Array | null> {
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), JAR_PREFETCH_TIMEOUT_MS);
+  const deadline = Date.now() + JAR_PREFETCH_TIMEOUT_MS;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) return null;
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), remaining);
+    try {
+      const resp = await fetch(url, {
+        headers: { 'User-Agent': 'okhttp/3.12.0' },
+        signal: controller.signal,
+      });
+      if (!resp.ok) {
+        const transient = resp.status === 408 || resp.status === 429 || resp.status >= 500;
+        try {
+          await resp.body?.cancel();
+        } catch {
+          // The response body is not needed for an error retry.
+        }
+        if (transient && attempt === 0 && Date.now() < deadline) {
+          console.log(`[jar-proxy] Prefetch retrying ${url.substring(0, 60)} after HTTP ${resp.status}`);
+          continue;
+        }
+        console.log(`[jar-proxy] Prefetch skipped ${url.substring(0, 60)}: HTTP ${resp.status}`);
+        return null;
+      }
+      const bytes = new Uint8Array(await resp.arrayBuffer());
+      if (bytes.byteLength <= 0 || bytes.byteLength > JAR_PREFETCH_MAX_BYTES) {
+        console.log(`[jar-proxy] Prefetch skipped ${url.substring(0, 60)}: size ${bytes.byteLength}`);
+        return null;
+      }
+      return bytes;
+    } catch (error: unknown) {
+      if (attempt === 0 && !controller.signal.aborted && Date.now() < deadline) {
+        console.log(`[jar-proxy] Prefetch retrying ${url.substring(0, 60)} after transient error`);
+        continue;
+      }
+      console.log(`[jar-proxy] Prefetch failed ${url.substring(0, 60)}: ${error instanceof Error ? error.message : String(error)}`);
+      return null;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+  return null;
+}
+
+async function defaultIsJarBinaryReady(storage: Storage, entry: JarEntry): Promise<boolean> {
+  const raw = await storage.get(`${KV_JAR_BIN_PREFIX}${entry.key}`);
+  if (!raw) return false;
   try {
-    const resp = await fetch(url, {
-      headers: { 'User-Agent': 'okhttp/3.12.0' },
-      signal: controller.signal,
-    });
-    if (!resp.ok) {
-      console.log(`[jar-proxy] Prefetch skipped ${url.substring(0, 60)}: HTTP ${resp.status}`);
-      return null;
-    }
-    const bytes = new Uint8Array(await resp.arrayBuffer());
-    if (bytes.byteLength <= 0 || bytes.byteLength > JAR_PREFETCH_MAX_BYTES) {
-      console.log(`[jar-proxy] Prefetch skipped ${url.substring(0, 60)}: size ${bytes.byteLength}`);
-      return null;
-    }
-    return bytes;
-  } catch (error: unknown) {
-    console.log(`[jar-proxy] Prefetch failed ${url.substring(0, 60)}: ${error instanceof Error ? error.message : String(error)}`);
-    return null;
-  } finally {
-    clearTimeout(timer);
+    const bytes = base64ToUint8Array(raw);
+    return validateJarBytes(bytes, entry.md5 || (isMd5Key(entry.key) ? entry.key : null)).valid;
+  } catch {
+    return false;
   }
 }
 
@@ -380,12 +409,45 @@ export async function prefetchJarBinaries(
   entries: JarEntry[],
   options: {
     writeBinary?: (key: string, bytes: Uint8Array) => Promise<void>;
+    isBinaryReady?: (entry: JarEntry) => Promise<boolean>;
     concurrency?: number;
     maxEntries?: number;
   } = {},
 ): Promise<void> {
   const unique = new Map(entries.map((entry) => [entry.key, entry]));
   const ready = await loadJarReadyKeys(storage);
+  const readyEntries = [...unique.values()].filter((entry) => entry.key && ready.has(entry.key));
+  const checkBinaryReady = options.isBinaryReady
+    || ((entry: JarEntry) => defaultIsJarBinaryReady(storage, entry));
+  const invalidReady: string[] = [];
+  let readyCursor = 0;
+  async function readyValidator(): Promise<void> {
+    while (readyCursor < readyEntries.length) {
+      const entry = readyEntries[readyCursor++];
+      let valid = false;
+      try {
+        valid = await checkBinaryReady(entry);
+      } catch (error: unknown) {
+        // 临时存储读取失败不能等同于二进制损坏；保留 ready，下一轮再核对。
+        console.warn(
+          `[jar-proxy] Ready check failed ${entry.key}:`,
+          error instanceof Error ? error.message : String(error),
+        );
+        valid = true;
+      }
+      if (!valid) invalidReady.push(entry.key);
+    }
+  }
+  if (readyEntries.length > 0) {
+    const validators = Math.min(JAR_PREFETCH_CONCURRENCY, readyEntries.length);
+    await Promise.all(Array.from({ length: validators }, () => readyValidator()));
+  }
+  if (invalidReady.length > 0) {
+    await updateReadyIndex(storage, [], invalidReady);
+    for (const key of invalidReady) ready.delete(key);
+    console.log(`[jar-proxy] Removed ${invalidReady.length} stale ready marker(s)`);
+  }
+
   let pending = [...unique.values()].filter((entry) => {
     if (!entry.key || ready.has(entry.key)) return false;
     if (entry.url && /\/jar\//i.test(entry.url)) return false;

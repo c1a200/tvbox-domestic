@@ -194,6 +194,9 @@ export interface SourceHealthRecord {
 export interface AppConfig {
   adminToken?: string;
   refreshToken?: string;
+  platform: 'cf' | 'node';
+  /** request: derive the public origin per request; local: use BASE_URL/smart routing. */
+  baseUrlMode: 'request' | 'local';
   speedTimeoutMs: number;
   siteTimeoutMs: number;
   fetchTimeoutMs: number;
@@ -201,8 +204,7 @@ export interface AppConfig {
   speedTestBudgetMs?: number;
   cronSchedule?: string;
   qualityTimezone?: string; // 质量分级调度时区（IANA 名称，默认 Asia/Shanghai）
-  workerBaseUrl?: string;  // CF 版设置，如 "https://tvbox.example.com"；本地不设置
-  localBaseUrl?: string;   // Node.js 版设置，如 "http://192.168.1.100:5678"；用于 JAR 代理
+  localBaseUrl?: string;   // 仅本地/Docker 模式使用的回退地址
   dockerMissingBaseUrl?: boolean;  // Docker 环境未配置 BASE_URL 时为 true
   // 自动抓取配置（环境变量驱动，未配置则不启用）
   scrapeSourceUrl?: string;

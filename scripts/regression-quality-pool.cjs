@@ -1,10 +1,13 @@
+const fs = require('fs');
 const path = require('path');
 const { buildSync } = require('esbuild');
 
 const root = path.resolve(__dirname, '..');
 const outDir = path.join(root, '.tmp-regression-build');
+fs.mkdirSync(outDir, { recursive: true });
 const outfile = path.join(outDir, 'quality.cjs');
 const jarHealthOutfile = path.join(outDir, 'jar-health.cjs');
+const searchQuotaOutfile = path.join(outDir, 'search-quota.cjs');
 
 buildSync({
   entryPoints: [path.join(root, 'src/core/quality.ts')],
@@ -24,6 +27,25 @@ buildSync({
   outfile: jarHealthOutfile,
 });
 
+buildSync({
+  entryPoints: [path.join(root, 'src/core/search-quota.ts')],
+  bundle: true,
+  platform: 'node',
+  target: 'node18',
+  format: 'cjs',
+  outfile: searchQuotaOutfile,
+});
+
+const extHealthOutfile = path.join(outDir, 'ext-health.cjs');
+buildSync({
+  entryPoints: [path.join(root, 'src/core/ext-health.ts')],
+  bundle: true,
+  platform: 'node',
+  target: 'node18',
+  format: 'cjs',
+  outfile: extHealthOutfile,
+});
+
 const {
   getQualityPoolHealth,
   QUALITY_POOL_FRESH_TTL_MS,
@@ -36,7 +58,9 @@ const {
   loadQualityPool,
   qualityScoreForEntry,
 } = require(outfile);
-const { probeJarHealth } = require(jarHealthOutfile);
+const { fetchJarProbe, probeJarHealth } = require(jarHealthOutfile);
+const { probeAndPruneParses } = require(searchQuotaOutfile);
+const { probeRemoteJsonExtHealth, filterInvalidRemoteJsonExtSites } = require(extHealthOutfile);
 
 function assert(condition, message) {
   if (!condition) throw new Error(message);
@@ -397,6 +421,148 @@ assert(isHardJarProbeFailure({ key: 'x', siteKey: 'x', result: 'error', speedMs:
   }
 
   {
+    const originalFetch = global.fetch;
+    try {
+      let timeoutCalls = 0;
+      global.fetch = async (url, init = {}) => {
+        const target = String(url);
+        if (target.endsWith('/invalid.json')) return new Response('{"broken":', { status: 200 });
+        if (target.endsWith('/empty.json')) return new Response('', { status: 200 });
+        if (target.endsWith('/html.json')) return new Response('<html>not json</html>', { status: 200 });
+        if (target.endsWith('/missing.json')) return new Response('not found', { status: 404 });
+        if (target.endsWith('/healthy.json')) {
+          return new Response(JSON.stringify({ api: 'csp_Hello', sites: [] }), { status: 200 });
+        }
+        if (target.endsWith('/slow.json')) {
+          timeoutCalls++;
+          return await new Promise((_, reject) => {
+            init.signal?.addEventListener('abort', () => {
+              const error = new Error('aborted');
+              error.name = 'AbortError';
+              reject(error);
+            }, { once: true });
+          });
+        }
+        return new Response('server error', { status: 503 });
+      };
+      const extSites = [
+        { key: 'ext-invalid', name: '非法 JSON', type: 3, api: 'csp_Invalid', ext: 'https://ext.example/invalid.json', searchable: 1 },
+        { key: 'ext-empty', name: '空扩展', type: 3, api: 'csp_Empty', ext: 'https://ext.example/empty.json', searchable: 1 },
+        { key: 'ext-html', name: 'HTML 扩展', type: 3, api: 'csp_Html', ext: 'https://ext.example/html.json', searchable: 1 },
+        { key: 'ext-missing', name: '缺失扩展', type: 3, api: 'csp_Missing', ext: 'https://ext.example/missing.json', searchable: 1 },
+        { key: 'ext-503', name: '临时故障扩展', type: 3, api: 'csp_503', ext: 'https://ext.example/busy.json', searchable: 1 },
+        { key: 'ext-healthy', name: '合法扩展', type: 3, api: 'csp_Healthy', ext: 'https://ext.example/healthy.json', searchable: 1 },
+        { key: 'ext-inline', name: '内联扩展', type: 3, api: 'csp_Inline', ext: '{"api":"inline"}', searchable: 1 },
+        { key: 'ext-local-js', name: '本地脚本入口', type: 3, api: 'csp_Local', ext: 'https://ext.example/script.js', searchable: 1 },
+      ];
+      const fastTimeoutSites = [
+        ...extSites,
+        { key: 'ext-slow', name: '超时扩展', type: 3, api: 'csp_Slow', ext: 'https://ext.example/slow.json', searchable: 1 },
+      ];
+      const probes = await probeRemoteJsonExtHealth(extSites);
+      const byUrl = new Map(probes.map((probe) => [probe.url, probe]));
+      assert(timeoutCalls === 0, 'no timeout probe should be made for ordinary JSON extension URLs');
+      assert(byUrl.get('https://ext.example/invalid.json').hardInvalid === true, 'HTTP 200 invalid JSON must be hard-invalid');
+      assert(byUrl.get('https://ext.example/empty.json').hardInvalid === true, 'HTTP 200 empty JSON extension must be hard-invalid');
+      assert(byUrl.get('https://ext.example/html.json').hardInvalid === true, 'HTTP 200 HTML masquerading as JSON must be hard-invalid');
+      assert(byUrl.get('https://ext.example/missing.json').hardInvalid === true, 'HTTP 404 JSON extension must be hard-invalid');
+      assert(byUrl.get('https://ext.example/busy.json').hardInvalid === false, 'HTTP 503 JSON extension must stay recoverable');
+      assert(byUrl.get('https://ext.example/healthy.json').result === 'ok' && byUrl.get('https://ext.example/healthy.json').hardInvalid === false,
+        'valid JSON extension must be retained');
+      assert(!byUrl.has('https://ext.example/script.js'), 'non-JSON extensions must not be probed as JSON configs');
+      assert(probes.every((probe) => probe.url.startsWith('https://ext.example/')), 'inline ext must not be probed as a URL');
+
+      const startedAt = Date.now();
+      const slowProbes = await probeRemoteJsonExtHealth([fastTimeoutSites[fastTimeoutSites.length - 1]]);
+      assert(timeoutCalls === 1, 'the timeout fixture must exercise the abort path');
+      assert(slowProbes.length === 1 && slowProbes[0].result === 'timeout' && slowProbes[0].hardInvalid === false,
+        'timed-out remote JSON extension must remain a recoverable fallback');
+      assert(Date.now() - startedAt >= 5000,
+        'timed-out extension probe must wait for the configured request timeout before classifying it');
+
+      const filtered = await filterInvalidRemoteJsonExtSites(fastTimeoutSites);
+      assert(filtered.sites.map((site) => site.key).join(',') === 'ext-503,ext-healthy,ext-inline,ext-local-js,ext-slow',
+        'aggregation filter must remove only definitively broken remote JSON extensions: '
+          + filtered.sites.map((site) => site.key).join(','));
+      assert(filtered.invalidSiteKeys.size === 4,
+        'invalid JSON extension filter must count every affected site');
+      assert(filtered.probes.length === 7,
+        'invalid JSON extension filter must probe each unique remote JSON URL once');
+    } finally {
+      global.fetch = originalFetch;
+    }
+  }
+
+  {
+    const audit = require(path.join(root, 'scripts/audit-delivered-sources.cjs'));
+    assert(audit.isGenericParserUrl('https://parser.example/jx?url=https%3A%2F%2Fvideo.example%2Fplay') === true,
+      'percent-encoded ?url= parser must be recognized as generic');
+    assert(audit.isGenericParserUrl('https://parser.example/jx?url=https://video.example/play') === true,
+      'raw ?url= parser must be recognized as generic');
+    assert(audit.isGenericParserUrl('https://parser.example/jx?url=') === true,
+      'bare ?url= parser entry must be recognized as generic even when the target is supplied by the client');
+    assert(audit.isGenericParserUrl('https://parser.example/jx?foo=bar&url=') === true,
+      'additional query parameters must not hide a generic ?url= parser entry');
+    assert(audit.isGenericParserUrl('https://parser.example/jx') === false,
+      'standalone parser URL must still be audited');
+    const originalFetch = global.fetch;
+    try {
+      let loadCalls = 0;
+      global.fetch = async () => {
+        loadCalls++;
+        if (loadCalls < 3) return new Response('busy', { status: 503 });
+        return new Response(JSON.stringify({ sites: [] }), { status: 200 });
+      };
+      const loaded = await audit.loadConfig('https://config.example/retry.json');
+      assert(loadCalls === 3 && loaded.loadAttempts === 3 && Array.isArray(loaded.config.sites),
+        'audit config loading must retry transient failures');
+
+      const calls = new Map();
+      const transientThenOk = (key, body, delayMs = 0) => {
+        const count = (calls.get(key) || 0) + 1;
+        calls.set(key, count);
+        return new Promise((resolve) => setTimeout(() => resolve(
+          count === 1 ? new Response('busy', { status: 503 }) : new Response(body, { status: 200 }),
+        ), delayMs));
+      };
+      global.fetch = async (url) => {
+        const target = String(url);
+        if (target.startsWith('https://api.example/list')) {
+          return transientThenOk('api-list', JSON.stringify({ class: [{ type_id: 1 }], list: [{ vod_id: 1 }] }));
+        }
+        if (target.startsWith('https://api.example/videolist')) {
+          return transientThenOk('api-video', JSON.stringify({ list: [{ vod_id: 1 }] }));
+        }
+        if (target === 'https://parser.example/standalone') {
+          return transientThenOk('parser', '<rss version="2.0"></rss>');
+        }
+        if (target === 'https://live.example/list.txt') {
+          return transientThenOk('live', '央视,#genre#\nCCTV1,https://stream.example/1.m3u8');
+        }
+        throw new Error('unexpected audit URL: ' + target);
+      };
+      const retried = await audit.auditConfig({
+        label: 'retry-fixture',
+        config: {
+          sites: [{ key: 'api', name: 'API', type: 1, api: 'https://api.example/list' }],
+          parses: [{ name: 'parser', url: 'https://parser.example/standalone' }],
+          lives: [{ name: 'live', url: 'https://live.example/list.txt' }],
+        },
+      }, new Map());
+      assert(retried.apiResults[0].list.valid && retried.apiResults[0].videos.valid,
+        'standard API list and videolist checks must retry transient failures');
+      assert(retried.apiResults[0].listAttempts === 2 && retried.apiResults[0].videoAttempts === 1,
+        'standard API checks must report retry attempts');
+      assert(retried.parseResults[0].valid && retried.parseResults[0].attempts === 2,
+        'parser reachability check must retry transient failures');
+      assert(retried.liveResults[0].valid && retried.liveResults[0].attempts === 2,
+        'live source check must retry transient failures');
+    } finally {
+      global.fetch = originalFetch;
+    }
+  }
+
+  {
     const emptyZip = new Uint8Array(22);
     emptyZip.set([0x50, 0x4b, 0x05, 0x06]);
     const originalFetch = global.fetch;
@@ -433,6 +599,101 @@ assert(isHardJarProbeFailure({ key: 'x', siteKey: 'x', result: 'error', speedMs:
         'proxy JAR mapping lookups must run concurrently; max concurrent=' + maxLookups);
       assert(elapsedMs < 220,
         'proxy JAR mapping lookups must not run serially; elapsed=' + elapsedMs + 'ms');
+    } finally {
+      global.fetch = originalFetch;
+    }
+  }
+
+  {
+    const originalFetch = global.fetch;
+    try {
+      global.fetch = async (url) => {
+        const text = String(url);
+        if (text.endsWith('/empty')) {
+          return new Response('', { status: 200 });
+        }
+        if (text.endsWith('/placeholder')) {
+          return new Response('<html><body>江湖路远，后会无期</body></html>', { status: 200 });
+        }
+        if (text.endsWith('/restricted')) {
+          return new Response('unauthorized', { status: 401 });
+        }
+        return new Response('<html><body><script>var parser = true;</script></body></html>', {
+          status: 200,
+        });
+      };
+      const mixed = await probeAndPruneParses([
+        { name: '空正文', url: 'https://parse.example/empty' },
+        { name: '占位页', url: 'https://parse.example/placeholder' },
+        { name: '受限入口', url: 'https://parse.example/restricted' },
+        { name: '正常入口', url: 'https://parse.example/healthy' },
+      ], 500, 4, 10, true);
+      assert(mixed.parses.length === 2,
+        'empty and placeholder parser pages must be removed while normal and 401 entries stay');
+      const keptNames = new Set(mixed.parses.map((parse) => parse.name));
+      assert(keptNames.has('正常入口') && keptNames.has('受限入口'),
+        'normal parser pages and 401 entries must be retained');
+      assert(mixed.report.invalidBodies === 2 && mixed.report.removed === 2
+        && mixed.report.failedProbe === false,
+      'empty and placeholder bodies must be reported as definitive invalid responses');
+
+      let retryCalls = 0;
+      global.fetch = async () => {
+        retryCalls++;
+        if (retryCalls === 1) return new Response('busy', { status: 503 });
+        return new Response('<html><body>healthy parser</body></html>', { status: 200 });
+      };
+      const retried = await probeAndPruneParses([
+        { name: '重试成功', url: 'https://parse.example/retry' },
+      ], 500, 1, 10, true);
+      assert(retryCalls === 2 && retried.parses.length === 1
+        && retried.report.removed === 0 && retried.report.failedProbe === false,
+      'a transient parser 5xx must be retried once and retained when the retry succeeds');
+
+      let networkFailureCalls = 0;
+      global.fetch = async () => {
+        networkFailureCalls++;
+        throw new TypeError('network unavailable');
+      };
+      const failedParses = [
+        { name: '网络失败1', url: 'https://parse.example/offline-1' },
+        { name: '网络失败2', url: 'https://parse.example/offline-2' },
+        { name: '网络失败3', url: 'https://parse.example/offline-3' },
+        { name: '网络失败4', url: 'https://parse.example/offline-4' },
+      ];
+      const networkFailure = await probeAndPruneParses(failedParses, 500, 4, 10, true);
+      assert(networkFailureCalls === 8,
+        'network failures must receive one retry each within the probe budget');
+      assert(networkFailure.report.failedProbe === true
+        && networkFailure.report.removed === 0
+        && networkFailure.report.removedNames.length === 0
+        && networkFailure.parses.length === failedParses.length,
+      'an all-network-failure probe must preserve every parser instead of emptying the list');
+    } finally {
+      global.fetch = originalFetch;
+    }
+  }
+
+  {
+    const emptyZip = new Uint8Array(22);
+    emptyZip.set([0x50, 0x4b, 0x05, 0x06]);
+    const originalFetch = global.fetch;
+    try {
+      for (const firstFailure of ['network', '503']) {
+        let calls = 0;
+        global.fetch = async () => {
+          calls++;
+          if (calls === 1) {
+            if (firstFailure === 'network') throw new TypeError('connection reset');
+            return new Response('busy', { status: 503 });
+          }
+          return new Response(emptyZip, { status: 200 });
+        };
+        const probe = await fetchJarProbe('https://jar.example/retry-' + firstFailure + '.jar', 1000);
+        assert(calls === 2 && probe.result === 'ok' && probe.status === 200
+          && probe.bytes?.byteLength === emptyZip.byteLength,
+        'JAR probe must retry once after a transient ' + firstFailure + ' failure');
+      }
     } finally {
       global.fetch = originalFetch;
     }

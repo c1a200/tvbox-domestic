@@ -17,14 +17,23 @@ buildSync({
 });
 
 const {
-  DEFAULT_RENDER_EDGE_HOST,
-  DEFAULT_RENDER_UPSTREAM_ORIGIN,
   handleRenderEdgeRequest,
-  isRenderEdgeHostname,
-  isRenderEdgeRequest,
   warmRenderUpstream,
   warmTvgateUpstream,
 } = require(outfile);
+
+const PUBLIC_ORIGIN = 'https://box.example';
+const SECOND_PUBLIC_ORIGIN = 'https://second-box.example';
+const CLIENT_ORIGIN = 'https://client-spoof.example';
+const RENDER_UPSTREAM_ORIGIN = 'https://box-origin.example';
+const TVGATE_UPSTREAM_ORIGIN = 'https://gateway-origin.example';
+
+function handleConfiguredEdgeRequest(request, context, options = {}) {
+  return handleRenderEdgeRequest(request, context, {
+    upstreamOrigin: RENDER_UPSTREAM_ORIGIN,
+    ...options,
+  });
+}
 
 function assert(condition, message) {
   if (!condition) throw new Error(message);
@@ -64,29 +73,91 @@ async function flush(context) {
 }
 
 (async () => {
-  assert(DEFAULT_RENDER_EDGE_HOST === 'box.176111.xyz', 'default Render edge host must stay stable');
-  assert(
-    DEFAULT_RENDER_UPSTREAM_ORIGIN === 'https://box666.onrender.com',
-    'default Render upstream must stay stable',
-  );
-  for (const host of ['box.176111.xyz', 'BOX.176111.XYZ', 'box.176111.xyz.']) {
-    assert(isRenderEdgeHostname(host), host + ' must match the Render edge host');
+  {
+    const cache = new MemoryEdgeCache();
+    const context = createContext();
+    let calls = 0;
+    const fetchImpl = async () => {
+      calls++;
+      const body = JSON.stringify({
+        sites: [{
+          key: 'origin-links',
+          api: RENDER_UPSTREAM_ORIGIN + '/api/demo',
+          ext: JSON.stringify({ image: RENDER_UPSTREAM_ORIGIN + '/img/demo.png' }),
+          unrelated: RENDER_UPSTREAM_ORIGIN + '.other.example/api',
+          query: RENDER_UPSTREAM_ORIGIN + '?v=1',
+        }],
+        spider: RENDER_UPSTREAM_ORIGIN + '/jar/demo',
+      });
+      return new Response(body, { headers: {
+        'Content-Type': 'application/json',
+        'Content-Length': String(Buffer.byteLength(body)),
+        ETag: '"upstream-body"',
+        'Last-Modified': 'Tue, 01 Dec 2026 00:00:00 GMT',
+      } });
+    };
+    const etags = [];
+    for (const origin of [PUBLIC_ORIGIN, SECOND_PUBLIC_ORIGIN]) {
+      const response = await handleConfiguredEdgeRequest(new Request(origin + '/', {
+        headers: { 'X-Forwarded-Host': 'attacker.example' },
+      }), context, { cache, fetchImpl });
+      const text = await response.text();
+      const body = JSON.parse(text);
+      assert(body.sites[0].api === origin + '/api/demo' && body.spider === origin + '/jar/demo',
+        'proxy must rewrite Render request-host links to each bound public origin');
+      assert(JSON.parse(body.sites[0].ext).image === origin + '/img/demo.png',
+        'proxy must rewrite links inside embedded JSON strings');
+      assert(body.sites[0].unrelated === RENDER_UPSTREAM_ORIGIN + '.other.example/api',
+        'proxy must not rewrite an unrelated host sharing the origin prefix');
+      assert(body.sites[0].query === origin + '?v=1', 'proxy must rewrite origin-only query URLs');
+      assert(Number(response.headers.get('content-length')) === Buffer.byteLength(text),
+        'rewritten response must retain an exact byte length');
+      const etag = response.headers.get('etag');
+      assert(etag && etag !== '"upstream-body"' && response.headers.get('last-modified') === null,
+        'rewritten body must have its own validator');
+      etags.push(etag);
+      await flush(context);
+    }
+    assert(etags[0] !== etags[1], 'different public origins must have different rewritten validators');
+    const conditional = await handleConfiguredEdgeRequest(new Request(PUBLIC_ORIGIN + '/', {
+      headers: { 'If-None-Match': etags[0] },
+    }), context, { cache, fetchImpl });
+    assert(conditional.status === 304 && calls === 2,
+      'rewritten config must support edge cache revalidation without refetching Render');
+
+    const live = await handleConfiguredEdgeRequest(new Request(PUBLIC_ORIGIN + '/live'), context, {
+      fetchImpl: async () => new Response('News,#genre#\nNews,' + RENDER_UPSTREAM_ORIGIN + '/live/demo\n', {
+        headers: { 'Content-Type': 'text/plain' },
+      }),
+    });
+    assert((await live.text()).includes(PUBLIC_ORIGIN + '/live/demo'),
+      'proxy must rewrite aggregate live text to the public origin');
   }
-  for (const host of ['box666.onrender.com', 'tvbox.176111.xyz', 'evil.box.176111.xyz', 'box.176111.xyz.evil']) {
-    assert(!isRenderEdgeHostname(host), host + ' must not match the Render edge host');
+
+  for (const origin of [PUBLIC_ORIGIN, SECOND_PUBLIC_ORIGIN, 'http://localhost:8787', 'https://any-bound-host.example']) {
+    const seen = [];
+    const response = await handleConfiguredEdgeRequest(
+      new Request(origin + '/config-full.json'),
+      createContext(),
+      {
+        fetchImpl: async (request) => {
+          seen.push(request);
+          return new Response('{"sites":[{"key":"any-host"}]}', { status: 200 });
+        },
+      },
+    );
+    assert(response.status === 200, 'any bound public host must be accepted: ' + origin);
+    assert(seen.length === 1 && seen[0].url === RENDER_UPSTREAM_ORIGIN + '/config-full.json',
+      'any bound public host must proxy to the configured Render upstream');
+    assert(seen[0].headers.get('x-forwarded-host') === new URL(origin).host
+      && seen[0].headers.get('x-forwarded-proto') === new URL(origin).protocol.replace(':', ''),
+    'proxy must expose the actual bound host and scheme to Render');
   }
-  assert(
-    isRenderEdgeRequest(new Request('https://box.176111.xyz/config-full.json')),
-    'Render edge requests must be detected by URL host',
-  );
-  assert(
-    !isRenderEdgeRequest(new Request('https://tvbox.176111.xyz/config-full.json')),
-    'TVBox Worker requests must not be treated as Render edge requests',
-  );
 
   {
     const seen = [];
     const ok = await warmRenderUpstream({
+      upstreamOrigin: RENDER_UPSTREAM_ORIGIN,
       fetchImpl: async (url, init) => {
         seen.push({ url, init });
         return new Response('{"version":"test"}', { status: 200 });
@@ -94,7 +165,7 @@ async function flush(context) {
     });
     assert(ok === true, 'Render warmup must report success for HTTP 200');
     assert(seen.length === 1, 'Render warmup must issue one request');
-    assert(seen[0].url === 'https://box666.onrender.com/version',
+    assert(seen[0].url === RENDER_UPSTREAM_ORIGIN + '/version',
       'Render warmup must target the Render origin version endpoint');
     assert(seen[0].init.method === 'GET', 'Render warmup must use GET');
     assert(seen[0].init.headers['cache-control'] === 'no-cache',
@@ -103,11 +174,13 @@ async function flush(context) {
       'Render warmup must bound the request with an abort signal');
 
     const failed = await warmRenderUpstream({
+      upstreamOrigin: RENDER_UPSTREAM_ORIGIN,
       fetchImpl: async () => new Response('unavailable', { status: 503 }),
     });
     assert(failed === false, 'Render warmup must report failure for non-200 responses');
 
     const errored = await warmRenderUpstream({
+      upstreamOrigin: RENDER_UPSTREAM_ORIGIN,
       fetchImpl: async () => {
         throw new Error('network down');
       },
@@ -116,6 +189,7 @@ async function flush(context) {
 
     const gatewaySeen = [];
     const gatewayOk = await warmTvgateUpstream({
+      upstreamOrigin: TVGATE_UPSTREAM_ORIGIN,
       fetchImpl: async (url, init) => {
         gatewaySeen.push({ url, init });
         return new Response('{"ok":true}', { status: 200 });
@@ -123,7 +197,7 @@ async function flush(context) {
     });
     assert(gatewayOk === true, 'Render gateway warmup must report success for HTTP 200');
     assert(gatewaySeen.length === 1, 'Render gateway warmup must issue one request');
-    assert(gatewaySeen[0].url === 'https://tvgate.onrender.com/healthz',
+    assert(gatewaySeen[0].url === TVGATE_UPSTREAM_ORIGIN + '/healthz',
       'Render gateway warmup must target the gateway health endpoint');
     assert(gatewaySeen[0].init.method === 'GET', 'Render gateway warmup must use GET');
     assert(gatewaySeen[0].init.headers['cache-control'] === 'no-cache',
@@ -131,11 +205,13 @@ async function flush(context) {
 
     const [renderIsolated, gatewayIsolated] = await Promise.all([
       warmRenderUpstream({
+        upstreamOrigin: RENDER_UPSTREAM_ORIGIN,
         fetchImpl: async () => {
           throw new Error('render down');
         },
       }),
       warmTvgateUpstream({
+        upstreamOrigin: TVGATE_UPSTREAM_ORIGIN,
         fetchImpl: async () => new Response('{"ok":true}', { status: 200 }),
       }),
     ]);
@@ -144,14 +220,102 @@ async function flush(context) {
 
     const [renderUp, gatewayDown] = await Promise.all([
       warmRenderUpstream({
+        upstreamOrigin: RENDER_UPSTREAM_ORIGIN,
         fetchImpl: async () => new Response('{"version":"test"}', { status: 200 }),
       }),
       warmTvgateUpstream({
+        upstreamOrigin: TVGATE_UPSTREAM_ORIGIN,
         fetchImpl: async () => new Response('unavailable', { status: 503 }),
       }),
     ]);
     assert(renderUp === true && gatewayDown === false,
       'gateway warmup failure must not change Render warmup success');
+
+    let unconfiguredFetchCalls = 0;
+    const unconfiguredOptions = {
+      fetchImpl: async () => {
+        unconfiguredFetchCalls++;
+        return new Response('unexpected', { status: 200 });
+      },
+    };
+    assert(await warmRenderUpstream(unconfiguredOptions) === false,
+      'missing Render upstream must skip warmup safely');
+    assert(await warmTvgateUpstream(unconfiguredOptions) === false,
+      'missing gateway upstream must skip warmup safely');
+    assert(unconfiguredFetchCalls === 0, 'missing warmup origins must not issue requests');
+  }
+
+  {
+    const context = createContext();
+    let calls = 0;
+    const fetchImpl = async () => {
+      calls++;
+      return new Response('{"sites":[{"key":"unexpected"}]}', { status: 200 });
+    };
+    for (const options of [
+      {},
+      { upstreamOrigin: 'ftp://invalid.example' },
+      { upstreamOrigin: 'https://origin.example/path' },
+      { upstreamOrigin: 'https://user:pass@origin.example' },
+    ]) {
+      const response = await handleRenderEdgeRequest(
+        new Request(PUBLIC_ORIGIN + '/config-full.json'),
+        context,
+        { ...options, fetchImpl },
+      );
+      assert(response.status === 503,
+        'Render proxy must fail clearly when upstream configuration is invalid');
+      assert(response.headers.get('cache-control') === 'no-store',
+        'Render misconfiguration must never be cached');
+    }
+    assert(calls === 0, 'invalid proxy configuration must not call an implicit upstream');
+  }
+
+  {
+    const cache = new MemoryEdgeCache();
+    const context = createContext();
+    const seen = [];
+    let calls = 0;
+    const fetchImpl = async (request) => {
+      calls++;
+      seen.push(request);
+      return new Response('{"sites":[{"key":"host-' + request.headers.get('x-forwarded-host') + '"}]}', {
+        status: 200,
+        headers: { 'Content-Type': 'application/json; charset=utf-8' },
+      });
+    };
+    for (const origin of [PUBLIC_ORIGIN, SECOND_PUBLIC_ORIGIN]) {
+      const response = await handleConfiguredEdgeRequest(
+        new Request(origin + '/config-full.json', {
+          headers: {
+            'X-Forwarded-Host': CLIENT_ORIGIN.replace('https://', ''),
+            'X-Forwarded-Proto': 'http',
+          },
+        }),
+        context,
+        { cache, fetchImpl },
+      );
+      assert(response.status === 200, 'multi-host proxy config response must return 200');
+    }
+    await flush(context);
+    assert(calls === 2, 'different bound hosts must not share one proxy cache entry');
+    assert(cache.entries.size === 2, 'each bound host must have its own proxy cache entry');
+    for (const [index, request] of seen.entries()) {
+      const expected = new URL(index === 0 ? PUBLIC_ORIGIN : SECOND_PUBLIC_ORIGIN);
+      assert(request.headers.get('x-forwarded-host') === expected.host,
+        'proxy must overwrite a client-supplied X-Forwarded-Host');
+      assert(request.headers.get('x-forwarded-proto') === 'https',
+        'proxy must overwrite a client-supplied X-Forwarded-Proto');
+      assert(request.headers.get('x-forwarded-host') !== new URL(CLIENT_ORIGIN).host,
+        'client forwarding headers must never reach Render');
+    }
+    const hit = await handleConfiguredEdgeRequest(
+      new Request(PUBLIC_ORIGIN + '/config-full.json?cache=1'),
+      context,
+      { cache, fetchImpl },
+    );
+    assert(hit.status === 200 && calls === 2,
+      'same-host config request must hit its own edge cache without fetching again');
   }
 
   {
@@ -171,7 +335,7 @@ async function flush(context) {
       const callNumber = calls;
       if (callNumber === 2) await refreshGate;
       completed++;
-      return new Response('{"seq":' + callNumber + '}', {
+      return new Response('{"sites":[{"key":"seq-' + callNumber + '"}]}', {
         status: 200,
         headers: {
           'Content-Type': 'application/json; charset=utf-8',
@@ -179,7 +343,7 @@ async function flush(context) {
           'Cache-Control': 'public, max-age=30, stale-while-revalidate=60',
           'Access-Control-Allow-Origin': '*',
           ETag: 'W/"render-etag-' + callNumber + '"',
-          'Content-Length': String(Buffer.byteLength('{"seq":' + callNumber + '}', 'utf8')),
+          'Content-Length': String(Buffer.byteLength('{"sites":[{"key":"seq-' + callNumber + '"}]}', 'utf8')),
           'cf-cache-status': 'DYNAMIC',
           'cf-ray': 'fake-ray-LAX',
           'rndr-id': 'fake-render-id',
@@ -190,8 +354,8 @@ async function flush(context) {
       });
     };
 
-    const first = await handleRenderEdgeRequest(
-      new Request('https://box.176111.xyz/config-full.json?from=tvbox', {
+    const first = await handleConfiguredEdgeRequest(
+      new Request('https://box.example/config-full.json?from=tvbox', {
         headers: {
           Authorization: 'Bearer client-admin',
           'If-None-Match': '"client-etag"',
@@ -206,12 +370,12 @@ async function flush(context) {
         },
       }),
       context,
-      { cache, fetchImpl, now: () => now },
+      { upstreamOrigin: RENDER_UPSTREAM_ORIGIN, cache, fetchImpl, now: () => now },
     );
     assert(first.status === 200, 'first Render config request must return 200');
-    assert(await first.text() === '{"seq":1}', 'first Render config response body must be preserved');
+    assert(await first.text() === '{"sites":[{"key":"seq-1"}]}', 'first Render config response body must be preserved');
     assert(first.headers.get('etag') === 'W/"render-etag-1"', 'Render ETag must be preserved');
-    assert(first.headers.get('content-length') === '9',
+    assert(first.headers.get('content-length') === '27',
       'Render config content length must be preserved');
     assert(
       first.headers.get('cache-control') === 'public, max-age=30, stale-while-revalidate=60',
@@ -233,15 +397,15 @@ async function flush(context) {
     const upstream = seen[0];
     assert(upstream instanceof Request, 'upstream fetch must receive a Request');
     assert(
-      upstream.url === 'https://box666.onrender.com/config-full.json?from=tvbox',
-      'Render config fetch must target box666.onrender.com, got ' + upstream.url,
+      upstream.url === 'https://box-origin.example/config-full.json?from=tvbox',
+      'Render config fetch must target box-origin.example, got ' + upstream.url,
     );
     assert(upstream.method === 'GET', 'Render config fetch must keep GET');
     assert(upstream.headers.get('accept-encoding') === 'identity',
       'Render config fetch must request identity encoding for cache storage');
     assert(upstream.headers.get('authorization') === 'Bearer client-admin',
       'Render config fetch must preserve Authorization');
-    assert(upstream.headers.get('x-forwarded-host') === 'box.176111.xyz',
+    assert(upstream.headers.get('x-forwarded-host') === 'box.example',
       'Render config fetch must expose the public host');
     assert(upstream.headers.get('x-forwarded-proto') === 'https',
       'Render config fetch must expose the public scheme');
@@ -264,23 +428,23 @@ async function flush(context) {
     await flush(context);
     assert(cache.entries.size === 1, 'successful Render config response must be written to edge cache');
 
-    const second = await handleRenderEdgeRequest(
-      new Request('https://box.176111.xyz/config-full.json?another=1'),
+    const second = await handleConfiguredEdgeRequest(
+      new Request('https://box.example/config-full.json?another=1'),
       context,
       { cache, fetchImpl, now: () => now + 5000 },
     );
-    assert(second.status === 200 && await second.text() === '{"seq":1}',
+    assert(second.status === 200 && await second.text() === '{"sites":[{"key":"seq-1"}]}',
       'query variants must hit the same Render edge cache entry');
     assert(second.headers.get('etag') === 'W/"render-etag-1"',
       'cached Render config must keep its ETag');
-    assert(second.headers.get('content-length') === '9',
+    assert(second.headers.get('content-length') === '27',
       'cached Render config must keep its content length');
     assert(second.headers.get('cf-cache-status') === null,
       'cached Render config must not leak stale upstream CF headers');
     assert(calls === 1, 'fresh Render config cache hits must not fetch upstream');
 
-    const notModified = await handleRenderEdgeRequest(
-      new Request('https://box.176111.xyz/config-full.json', {
+    const notModified = await handleConfiguredEdgeRequest(
+      new Request('https://box.example/config-full.json', {
         headers: { 'If-None-Match': 'W/"render-etag-1"' },
       }),
       context,
@@ -295,8 +459,8 @@ async function flush(context) {
     assert(calls === 1, 'conditional Render config cache hits must not fetch upstream');
 
     now += 30000;
-    const stale = await handleRenderEdgeRequest(
-      new Request('https://box.176111.xyz/config-full.json?stale=1', {
+    const stale = await handleConfiguredEdgeRequest(
+      new Request('https://box.example/config-full.json?stale=1', {
         headers: { 'If-None-Match': 'W/"render-etag-1"' },
       }),
       context,
@@ -310,7 +474,7 @@ async function flush(context) {
     assert(calls === 2 && completed === 2,
       'stale Render config must trigger exactly one background refresh');
     const refreshRequest = seen[1];
-    assert(refreshRequest.url === 'https://box666.onrender.com/config-full.json',
+    assert(refreshRequest.url === 'https://box-origin.example/config-full.json',
       'background Render refresh must use a clean canonical upstream URL');
     assert(refreshRequest.headers.get('accept-encoding') === 'identity',
       'background Render refresh must keep identity encoding');
@@ -319,12 +483,12 @@ async function flush(context) {
         'background Render refresh must strip ' + name);
     }
 
-    const refreshed = await handleRenderEdgeRequest(
-      new Request('https://box.176111.xyz/config-full.json'),
+    const refreshed = await handleConfiguredEdgeRequest(
+      new Request('https://box.example/config-full.json'),
       context,
       { cache, fetchImpl, now: () => now + 100 },
     );
-    assert(refreshed.status === 200 && await refreshed.text() === '{"seq":2}',
+    assert(refreshed.status === 200 && await refreshed.text() === '{"sites":[{"key":"seq-2"}]}',
       'refreshed Render config must become the next cache hit');
     assert(refreshed.headers.get('etag') === 'W/"render-etag-2"',
       'refreshed Render config must update its ETag');
@@ -337,11 +501,11 @@ async function flush(context) {
     const seen = [];
     const fetchImpl = async (request) => {
       seen.push(request);
-      if (request.url === 'https://box666.onrender.com/admin/settings?x=1') {
+      if (request.url === 'https://box-origin.example/admin/settings?x=1') {
         return new Response('{"ok":true}', {
           status: 302,
           headers: {
-            Location: 'https://box666.onrender.com/admin/sign-in?next=%2Fadmin',
+            Location: 'https://box-origin.example/admin/sign-in?next=%2Fadmin',
             'Set-Cookie': 'session=abc; Path=/; HttpOnly',
             'Content-Type': 'application/json; charset=utf-8',
             'cf-cache-status': 'DYNAMIC',
@@ -360,8 +524,8 @@ async function flush(context) {
       });
     };
 
-    const admin = await handleRenderEdgeRequest(
-      new Request('https://box.176111.xyz/admin/settings?x=1', {
+    const admin = await handleConfiguredEdgeRequest(
+      new Request('https://box.example/admin/settings?x=1', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -376,7 +540,7 @@ async function flush(context) {
     );
     assert(admin.status === 302, 'non-config Render responses must preserve status codes');
     assert(
-      admin.headers.get('location') === 'https://box.176111.xyz/admin/sign-in?next=%2Fadmin',
+      admin.headers.get('location') === 'https://box.example/admin/sign-in?next=%2Fadmin',
       'upstream Render Location headers must be rewritten to the public origin',
     );
     assert(admin.headers.get('set-cookie') === 'session=abc; Path=/; HttpOnly',
@@ -386,7 +550,7 @@ async function flush(context) {
 
     assert(seen.length === 1, 'non-config Render requests must proxy once');
     const upstreamAdmin = seen[0];
-    assert(upstreamAdmin.url === 'https://box666.onrender.com/admin/settings?x=1',
+    assert(upstreamAdmin.url === 'https://box-origin.example/admin/settings?x=1',
       'non-config Render requests must preserve the upstream path and query');
     assert(upstreamAdmin.method === 'POST', 'non-config Render requests must preserve the method');
     assert(await upstreamAdmin.text() === '{"enabled":true}',
@@ -395,7 +559,7 @@ async function flush(context) {
       'non-config Render requests must preserve content-type');
     assert(upstreamAdmin.headers.get('authorization') === 'Bearer client-admin',
       'non-config Render requests must preserve Authorization');
-    assert(upstreamAdmin.headers.get('x-forwarded-host') === 'box.176111.xyz',
+    assert(upstreamAdmin.headers.get('x-forwarded-host') === 'box.example',
       'non-config Render requests must expose the public host');
     assert(upstreamAdmin.headers.get('x-forwarded-proto') === 'https',
       'non-config Render requests must expose the public scheme');
@@ -403,14 +567,14 @@ async function flush(context) {
       && upstreamAdmin.headers.get('x-forwarded-for') === null,
     'non-config Render requests must strip client forwarding headers before proxying');
 
-    const live = await handleRenderEdgeRequest(
-      new Request('https://box.176111.xyz/live/abc?token=1'),
+    const live = await handleConfiguredEdgeRequest(
+      new Request('https://box.example/live/abc?token=1'),
       context,
       { cache, fetchImpl },
     );
     assert(live.status === 200 && (await live.text()).startsWith('#EXTM3U'),
       'non-config live paths must stream through the Render proxy');
-    assert(seen[1].url === 'https://box666.onrender.com/live/abc?token=1',
+    assert(seen[1].url === 'https://box-origin.example/live/abc?token=1',
       'live proxy paths must preserve the path and query');
     assert(cache.entries.size === 0, 'non-config Render responses must never enter the config cache');
   }
@@ -430,8 +594,8 @@ async function flush(context) {
       throw new Error('simulated upstream outage');
     };
 
-    const unavailable = await handleRenderEdgeRequest(
-      new Request('https://box.176111.xyz/'),
+    const unavailable = await handleConfiguredEdgeRequest(
+      new Request('https://box.example/'),
       context,
       { cache, fetchImpl },
     );
@@ -440,8 +604,8 @@ async function flush(context) {
     assert(cache.entries.size === 0,
       'non-200 Render config responses must never be cached');
 
-    const failed = await handleRenderEdgeRequest(
-      new Request('https://box.176111.xyz/'),
+    const failed = await handleConfiguredEdgeRequest(
+      new Request('https://box.example/'),
       context,
       { cache, fetchImpl },
     );
@@ -463,17 +627,18 @@ async function flush(context) {
       const context = createContext();
       let calls = 0;
       const response = await handleRenderEdgeRequest(
-        new Request('https://box.176111.xyz' + pathname),
+        new Request('https://box.example' + pathname),
         context,
         {
           cache,
+          upstreamOrigin: RENDER_UPSTREAM_ORIGIN,
           fetchImpl: async (request) => {
             calls++;
             assert(
-              request.url === 'https://box666.onrender.com' + pathname,
+              request.url === 'https://box-origin.example' + pathname,
               'Render config path must proxy to the same upstream path: ' + pathname,
             );
-            return new Response('{"ok":true}', {
+            return new Response('{"sites":[{"key":"render-path"}]}', {
               status: 200,
               headers: { 'Content-Type': 'application/json; charset=utf-8' },
             });
@@ -490,10 +655,11 @@ async function flush(context) {
       const context = createContext();
       let calls = 0;
       const response = await handleRenderEdgeRequest(
-        new Request('https://box.176111.xyz' + pathname),
+        new Request('https://box.example' + pathname),
         context,
         {
           cache,
+          upstreamOrigin: RENDER_UPSTREAM_ORIGIN,
           fetchImpl: async () => {
             calls++;
             return new Response('proxied', { status: 200 });
@@ -525,8 +691,8 @@ async function flush(context) {
       });
     };
 
-    const first = await handleRenderEdgeRequest(
-      new Request('https://box.176111.xyz/live?client=1'),
+    const first = await handleConfiguredEdgeRequest(
+      new Request('https://box.example/live?client=1'),
       context,
       { cache, fetchImpl, now: () => 1000 },
     );
@@ -540,8 +706,8 @@ async function flush(context) {
     assert(calls === 1 && cache.entries.size === 1,
       'ready Render live aggregate responses must be cached');
 
-    const hit = await handleRenderEdgeRequest(
-      new Request('https://box.176111.xyz/live?client=2'),
+    const hit = await handleConfiguredEdgeRequest(
+      new Request('https://box.example/live?client=2'),
       context,
       { cache, fetchImpl, now: () => 40000 },
     );
@@ -566,9 +732,9 @@ async function flush(context) {
     };
     for (let attempt = 0; attempt < 2; attempt++) {
       const response = await handleRenderEdgeRequest(
-        new Request('https://box.176111.xyz/live'),
+        new Request('https://box.example/live'),
         rebuildingContext,
-        { cache: rebuildingCache, fetchImpl: rebuildingFetch },
+        { cache: rebuildingCache, upstreamOrigin: RENDER_UPSTREAM_ORIGIN, fetchImpl: rebuildingFetch },
       );
       await flush(rebuildingContext);
       assert(response.status === 200 && response.headers.get('x-live-source-state') === 'rebuilding',

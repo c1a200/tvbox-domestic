@@ -32,6 +32,7 @@ import { deduplicateSimilarNames } from './core/dedup';
 import { logger } from './core/logger';
 import { clearDirtyMarker } from './core/dirty-marker';
 import { loadQualityPool, runQualityGrading } from './core/quality';
+import { filterInvalidRemoteJsonExtSites } from './core/ext-health';
 import type { NameTransformConfig, EdgeProxyConfig } from './core/types';
 
 function publicSites<T extends { __upstreamNames?: string[] }>(sites: T[]): T[] {
@@ -50,18 +51,23 @@ function publicConfig<T extends { sites?: Array<{ __upstreamNames?: string[] }> 
 export interface AggregationRunOptions {
   waitUntil?: (task: Promise<void>) => void;
   writeBinary?: (key: string, bytes: Uint8Array) => Promise<void>;
+  isBinaryReady?: (entry: JarEntry) => Promise<boolean>;
 }
+
+export type AggregationRunResult =
+  | { status: 'completed' }
+  | { status: 'skipped'; reason: string };
 
 export async function runAggregation(
   storage: Storage,
   config: AppConfig,
   options: AggregationRunOptions = {},
-): Promise<void> {
+): Promise<AggregationRunResult> {
   const startTime = Date.now();
   logger.info('aggregation', 'Starting...');
 
   try {
-    await _runAggregation(storage, config, startTime, options);
+    return await _runAggregation(storage, config, startTime, options);
   } catch (error: unknown) {
     const msg = error instanceof Error ? error.message : String(error);
     const stack = error instanceof Error ? error.stack : '';
@@ -98,7 +104,7 @@ export async function runAggregation(
   }
 }
 
-async function _runAggregation(storage: Storage, config: AppConfig, startTime: number, options: AggregationRunOptions): Promise<void> {
+async function _runAggregation(storage: Storage, config: AppConfig, startTime: number, options: AggregationRunOptions): Promise<AggregationRunResult> {
 
   // ── 日志收集用局部变量 ──
   let logFetchResults: SourceFetchResult[] = [];
@@ -170,7 +176,7 @@ async function _runAggregation(storage: Storage, config: AppConfig, startTime: n
 
   if (sources.length === 0 && !hasMacCMS) {
     logger.warn('aggregation', 'No sources configured, nothing to do');
-    return;
+    return { status: 'skipped', reason: 'no-sources' };
   }
 
   const activeSources = sources.filter(s => !s.disabled);
@@ -214,7 +220,7 @@ async function _runAggregation(storage: Storage, config: AppConfig, startTime: n
     logger.info('aggregation', `Source URL blacklist: ${sourceUrlBlacklist.size} entries`);
   }
   let proxyConfig: FetchProxyConfig | undefined;
-  if (!config.workerBaseUrl) {
+  if (config.platform === 'node') {
     // 本地模式：读取边缘代理配置
     const edgeRaw = await storage.get(KV_EDGE_PROXIES);
     if (edgeRaw) {
@@ -236,7 +242,7 @@ async function _runAggregation(storage: Storage, config: AppConfig, startTime: n
 
   if (sourcedConfigs.length === 0 && inlineConfigs.length === 0 && macCMSConfigs.length === 0) {
     logger.warn('aggregation', 'No valid configs fetched and no MacCMS/inline sources, keeping previous cache');
-    return;
+    return { status: 'skipped', reason: 'no-valid-configs' };
   }
 
   // Step 3: 用 fetch 耗时筛选配置源
@@ -306,6 +312,18 @@ async function _runAggregation(storage: Storage, config: AppConfig, startTime: n
   merged = cleanEmptyEntries(merged);
   merged = cleanLocalRefs(merged);
 
+  // Step 4.7: 明确破损的远程 JSON 扩展不能交给客户端。仅剔除 404/410、
+  // 空正文或无法解析为 JSON 的入口；超时、鉴权与 5xx 仍保留给客户端回退验证。
+  if (merged.sites && merged.sites.length > 0) {
+    const jsonExtResult = await filterInvalidRemoteJsonExtSites(merged.sites);
+    merged.sites = jsonExtResult.sites;
+    logger.infoFields('aggregation', 'remote-json-ext-probe', {
+      urls: jsonExtResult.probes.length,
+      invalidUrls: jsonExtResult.probes.filter((probe) => probe.hardInvalid).length,
+      removedSites: jsonExtResult.invalidSiteKeys.size,
+    });
+  }
+
   // JS HTTP 入口不再提前排除：它们可复用站点 HTTP 探针做质量排序，
   // 最终脚本执行仍由客户端完成。
 
@@ -328,7 +346,7 @@ async function _runAggregation(storage: Storage, config: AppConfig, startTime: n
   const speedTestRaw = await storage.get(KV_SPEED_TEST_ENABLED);
   const speedTestEnabled = speedTestRaw !== 'false';
   const probeDepthRaw = await storage.get(KV_SITE_PROBE_DEPTH);
-  const probeDeep = probeDepthRaw !== 'shallow' && !config.workerBaseUrl; // CF Worker 强制 shallow
+  const probeDeep = probeDepthRaw !== 'shallow' && config.platform === 'node'; // CF Worker 强制 shallow
   let siteProbeMap: Map<string, SiteProbeResult> = new Map();
   let siteSpeedMap: Map<string, number | null> = new Map();
 
@@ -351,7 +369,7 @@ async function _runAggregation(storage: Storage, config: AppConfig, startTime: n
       const { sites: filteredSites, filtered } = filterUnreachableSites(merged.sites, siteProbeMap);
       merged.sites = filteredSites;
 
-      if (!config.workerBaseUrl) {
+      if (config.platform === 'node') {
         merged.sites = appendSpeedToName(merged.sites, siteProbeMap);
       }
     }
@@ -452,7 +470,7 @@ async function _runAggregation(storage: Storage, config: AppConfig, startTime: n
   if (liveDisabled) {
     logger.info('aggregation', 'Step 6.5: Live disabled, skipping');
     merged.lives = [];
-  } else if (config.workerBaseUrl) {
+  } else if (config.platform === 'cf') {
     // CF 只收集并持久化直播输入，下载/解析/文本预构建由独立分片任务推进。
     // 聚合主任务不会因直播上游超时被截断，也不会下发尚未生成正文的入口。
     const ignoreAggregatedLivesRaw = await storage.get(KV_IGNORE_AGGREGATED_LIVES);
@@ -715,8 +733,8 @@ async function _runAggregation(storage: Storage, config: AppConfig, startTime: n
     const beforeParses = merged.parses.length;
     const { parses: healthyParses, report: parseReport } = await probeAndPruneParses(
       merged.parses,
-      config.workerBaseUrl ? 3000 : 3500,
-      config.workerBaseUrl ? 6 : 12,
+      config.platform === 'cf' ? 3000 : 3500,
+      config.platform === 'cf' ? 6 : 12,
       quotaConfig.maxParses ?? 0,
       quotaConfig.pruneDeadParses !== false,
     );
@@ -729,6 +747,7 @@ async function _runAggregation(storage: Storage, config: AppConfig, startTime: n
       timeouts: parseReport.timeouts,
       httpErrors: parseReport.httpErrors,
       networkErrors: parseReport.networkErrors,
+      invalidBodies: parseReport.invalidBodies,
       failedProbe: parseReport.failedProbe === true,
       parseLimit: parseReport.parseLimit ?? 0,
       parseTruncated: parseReport.parseTruncated ?? 0,
@@ -754,7 +773,8 @@ async function _runAggregation(storage: Storage, config: AppConfig, startTime: n
   if (jarEntries.length > 0) {
     const prefetchTask = prefetchJarBinaries(storage, jarEntries, {
       writeBinary: options.writeBinary,
-      maxEntries: config.workerBaseUrl
+      isBinaryReady: options.isBinaryReady,
+      maxEntries: config.platform === 'cf'
         ? JAR_PREFETCH_CF_MAX_ENTRIES
         : JAR_PREFETCH_NODE_MAX_ENTRIES,
     });
@@ -767,36 +787,27 @@ async function _runAggregation(storage: Storage, config: AppConfig, startTime: n
     }
     logger.infoFields('aggregation', 'jar-prefetch-scheduled', {
       count: jarEntries.length,
-      platform: config.workerBaseUrl ? 'cf' : 'node',
+      platform: config.platform,
     });
   }
 
-  // Step 7.5: 注入图片代理前缀（统一用占位符或边缘代理）
-  const edgeRaw = await storage.get(KV_EDGE_PROXIES);
-  if (edgeRaw) {
-    const edge: EdgeProxyConfig = JSON.parse(edgeRaw);
-    if (edge.cf) {
-      merged.pic = `${edge.cf.replace(/\/$/, '')}/img/`;
-      logger.infoFields('aggregation', 'pic-proxy-injected-edge', { pic: merged.pic });
-    } else {
-      merged.pic = `${BASE_URL_PLACEHOLDER}/img/`;
-      logger.infoFields('aggregation', 'pic-proxy-placeholder', { pic: merged.pic });
-    }
-  } else {
-    merged.pic = `${BASE_URL_PLACEHOLDER}/img/`;
-    logger.infoFields('aggregation', 'pic-proxy-placeholder', { pic: merged.pic });
-  }
+  // Step 7.5: 注入图片代理前缀。始终持久化占位符，响应时按当前请求的地址展开，
+  // 避免某个部署域名被写进所有客户端共享的缓存配置。
+  merged.pic = `${BASE_URL_PLACEHOLDER}/img/`;
+  logger.infoFields('aggregation', 'pic-proxy-placeholder', { pic: merged.pic });
 
   // Save the final processed lives to KV_LIVE_MERGED_DATA (so /live.json can serve them).
   // Node/Render 在直播源临时全部失败时保留上一版输出；直播主动禁用或无源时仍正常清空。
-  const preservePreviousLiveOutput = !config.workerBaseUrl && liveMergeFailed && previousLiveLives.length > 0;
+  const preservePreviousLiveOutput = config.platform === 'node'
+    && liveMergeFailed
+    && previousLiveLives.length > 0;
   if (preservePreviousLiveOutput) {
     logger.warn('aggregation', 'Skipping live output overwrite because this refresh produced no valid channels');
   } else {
     await storage.put(KV_LIVE_MERGED_DATA, JSON.stringify(merged.lives || []));
     // 运行时 TXT/版本由 rebuildLiveOutput 统一生成，禁止在此用 Date.now()
     // 覆盖指纹版本，否则策略变化后旧缓存会被错误判定为最新。
-    if (config.workerBaseUrl && !liveDisabled && ((merged.lives?.length) || 0) > 0) {
+    if (config.platform === 'cf' && !liveDisabled && ((merged.lives?.length) || 0) > 0) {
       await storage.put(KV_LIVE_RUNTIME_EMPTY_AT, '');
     }
   }
@@ -806,17 +817,14 @@ async function _runAggregation(storage: Storage, config: AppConfig, startTime: n
   {
     const liveEntries = merged.lives || [];
     const isNative = liveEntries.some((l: any) => l.group && Array.isArray(l.channels));
-    const workerBaseUrl = config.workerBaseUrl;
-
-    if (workerBaseUrl) {
+    if (config.platform === 'cf') {
       // CF Workers 模式。不能以 merged.lives.length > 0 为前置条件：
       // 冷启动或分片首轮可能没有就绪源，此时必须明确清空，不能保留旧模式残留。
-      const normalizedBaseUrl = workerBaseUrl.replace(/\/$/, '');
       const liveMergeMode = (await storage.get(KV_LIVE_MERGE_MODE)) || 'separated';
       if (liveMergeMode === 'merged') {
         const readyEntries = await listLiveProxyEntries(storage);
         merged.lives = readyEntries.length > 0
-          ? [{ name: '直播(聚合)', type: 0, url: `${normalizedBaseUrl}/live` }]
+          ? [{ name: '直播(聚合)', type: 0, url: `${BASE_URL_PLACEHOLDER}/live` }]
           : [];
         console.log(
           `[aggregation] Step 7.8: ${merged.lives.length > 0 ? 'Unified live entry' : 'No ready live sources'} for /live (CF Workers)`,
@@ -828,7 +836,7 @@ async function _runAggregation(storage: Storage, config: AppConfig, startTime: n
         merged.lives = readyEntries.map((entry) => ({
           name: entry.name || '直播源',
           type: 0,
-          url: `${normalizedBaseUrl}/live/${entry.key}`,
+          url: `${BASE_URL_PLACEHOLDER}/live/${entry.key}`,
         }));
         console.log(
           `[aggregation] Step 7.8: Exposed ${merged.lives.length} prebuilt /live/<key> sources`,
@@ -932,12 +940,13 @@ async function _runAggregation(storage: Storage, config: AppConfig, startTime: n
   if (addedSites.length > 0 || removedSites.length > 0) {
     logger.infoFields('aggregation', 'site-diff', { added: addedSites.length, removed: removedSites.length });
   }
+  return { status: 'completed' };
 }
 
 /**
  * 处理 MacCMS 源：
- * - CF 版（有 workerBaseUrl）：直接转换，API 指向代理路由
- * - 本地版（无 workerBaseUrl）：并发验证 + 过滤不可达站点 + 收集延迟
+ * - CF：直接转换，API 指向代理路由
+ * - Node：并发验证 + 过滤不可达站点 + 收集延迟
  */
 async function processMacCMSSources(
   storage: Storage,
@@ -957,11 +966,11 @@ async function processMacCMSSources(
   let validEntries: MacCMSSourceEntry[];
   let speedMap: Map<string, number> | undefined;
 
-  const edgeProxiesRaw = !config.workerBaseUrl ? await storage.get(KV_EDGE_PROXIES) : null;
+  const edgeProxiesRaw = config.platform === 'node' ? await storage.get(KV_EDGE_PROXIES) : null;
 
-  if (config.workerBaseUrl || edgeProxiesRaw) {
+  if (config.platform === 'cf' || edgeProxiesRaw) {
     // CF 版或本地有 edge proxy：跳过验证，运行时代理兜底
-    logger.info('aggregation', `Skipping MacCMS validation (${config.workerBaseUrl ? 'CF proxy' : 'edge proxy configured'})`);
+    logger.info('aggregation', `Skipping MacCMS validation (${config.platform === 'cf' ? 'CF proxy' : 'edge proxy configured'})`);
     validEntries = activeEntries;
   } else {
     // 本地版无 edge proxy：并发验证，过滤不可达站点

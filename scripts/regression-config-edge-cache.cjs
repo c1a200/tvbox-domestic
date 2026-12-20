@@ -6,6 +6,7 @@ const root = path.resolve(__dirname, '..');
 const outDir = path.join(root, '.tmp-regression-build');
 fs.mkdirSync(outDir, { recursive: true });
 const outfile = path.join(outDir, 'config-edge-cache.cjs');
+const cfEntryOutfile = path.join(outDir, 'cf-entry.cjs');
 
 buildSync({
   entryPoints: [path.join(root, 'src/core/config-edge-cache.ts')],
@@ -16,11 +17,22 @@ buildSync({
   outfile,
 });
 
+buildSync({
+  entryPoints: [path.join(root, 'src/cf-entry.ts')],
+  bundle: true,
+  platform: 'node',
+  target: 'node18',
+  format: 'cjs',
+  outfile: cfEntryOutfile,
+});
+
 const {
   configEdgeCacheUrl,
   isConfigEdgeCacheableRequest,
+  isLiveSourceEdgeCacheableRequest,
   serveConfigWithEdgeCache,
 } = require(outfile);
+const cfWorker = require(cfEntryOutfile).default;
 
 function assert(condition, message) {
   if (!condition) throw new Error(message);
@@ -43,6 +55,20 @@ class MemoryEdgeCache {
   async delete(request) {
     return this.entries.delete(request.url);
   }
+}
+
+const CONFIG_CACHE_PARAM = '__tvbox_edge_cache';
+const CONFIG_CACHE_VERSION = 'v2';
+
+function configCacheKey(url) {
+  const key = new URL(url);
+  key.search = '';
+  key.searchParams.set(CONFIG_CACHE_PARAM, CONFIG_CACHE_VERSION);
+  return key.toString();
+}
+
+function configJson(marker, sites = [{ key: marker }]) {
+  return JSON.stringify({ sites });
 }
 
 function createContext() {
@@ -81,9 +107,7 @@ async function flush(context) {
     }
     const nonCacheable = [
       new Request('https://box.example/', { method: 'POST' }),
-      new Request('https://box.example/live/abc'),
       new Request('https://box.example/admin'),
-      new Request('https://box.example/auth/code-a/live/abc'),
       new Request('https://box.example/auth/code-a/other.json'),
     ];
     for (const request of nonCacheable) {
@@ -94,6 +118,25 @@ async function flush(context) {
         'https://box.example/config-full.json',
       'config cache URLs must ignore query strings',
     );
+    for (const url of [
+      'https://box.example/live/abc',
+      'https://box.example/lives/abc',
+      'https://box.example/auth/code-a/live/abc',
+      'https://box.example/auth/code-a/lives/abc',
+    ]) {
+      assert(isLiveSourceEdgeCacheableRequest(new Request(url)),
+        url + ' must be recognized as a single live source path');
+      assert(!isConfigEdgeCacheableRequest(new Request(url)),
+        url + ' must remain opt-in for the CF Worker live source cache');
+    }
+    for (const url of [
+      'https://box.example/live/abc/extra',
+      'https://box.example/auth/code-a/live/abc/extra',
+      'https://box.example/live/abc/',
+    ]) {
+      assert(!isLiveSourceEdgeCacheableRequest(new Request(url)),
+        url + ' must not match the single live source cache');
+    }
   }
 
   {
@@ -201,6 +244,53 @@ async function flush(context) {
   {
     const cache = new MemoryEdgeCache();
     const context = createContext();
+    const body = '{"sites":[{"key":"edge-hit"}]}';
+    const now = Date.now();
+    cache.entries.set(configCacheKey('https://tvbox.example/config-full.json'), new Response(body, {
+      status: 200,
+      headers: {
+        'Content-Type': 'application/json; charset=utf-8',
+        'Content-Disposition': 'attachment; filename="tvbox-config-full.json"',
+        ETag: '"edge-hit"',
+        Age: '336',
+        'Cache-Control': 'public, max-age=86430',
+        'X-TVBox-Origin-Cache-Control': 'public, max-age=30, stale-while-revalidate=60',
+        'X-TVBox-Edge-Cached-At': String(now),
+      },
+    }));
+    const originalCaches = global.caches;
+    try {
+      global.caches = { default: cache };
+      const env = {
+        get TVBOX_KV() {
+          throw new Error('KV must not be accessed on a Worker config cache HIT');
+        },
+      };
+      const response = await cfWorker.fetch(
+        new Request('https://tvbox.example/config-full.json?client=1'),
+        env,
+        context,
+      );
+      assert(response.status === 200 && await response.text() === body,
+        'CF Worker must serve config directly from its edge cache');
+      assert(response.headers.get('cache-control') === 'public, max-age=30, stale-while-revalidate=60',
+        'CF Worker cache HIT must restore the client cache-control header');
+      assert(response.headers.get('x-tvbox-edge-cached-at') === null
+        && response.headers.get('x-tvbox-origin-cache-control') === null
+        && response.headers.get('age') === null,
+      'CF Worker cache HIT must strip internal cache metadata and age');
+      await flush(context);
+      assert(context.tasks.length === 0,
+        'CF Worker fresh cache HIT must not schedule any compute or refresh work');
+    } finally {
+      if (originalCaches === undefined) delete global.caches;
+      else global.caches = originalCaches;
+    }
+  }
+
+  {
+    const cache = new MemoryEdgeCache();
+    const context = createContext();
     let now = 1000;
     let calls = 0;
     const staleContext = createContext();
@@ -211,7 +301,7 @@ async function flush(context) {
     const compute = async () => {
       calls++;
       if (calls === 2) await refreshGate;
-      return new Response('body-' + calls, {
+      return new Response(configJson('body-' + calls), {
         status: 200,
         headers: {
           ETag: '"etag-' + calls + '"',
@@ -234,7 +324,7 @@ async function flush(context) {
       compute,
       { cache, now: () => now },
     );
-    assert(stale.status === 200 && await stale.text() === 'body-1',
+    assert(stale.status === 200 && await stale.text() === configJson('body-1'),
       'stale edge cache entries must return immediately during revalidation');
     assert(stale.headers.get('cache-control') === 'public, max-age=30, stale-while-revalidate=300',
       'stale responses must preserve the client cache-control policy');
@@ -244,7 +334,7 @@ async function flush(context) {
       compute,
       { cache, now: () => now + 100 },
     );
-    assert(await duplicate.text() === 'body-1' && staleContext.tasks.length === 1,
+    assert(await duplicate.text() === configJson('body-1') && staleContext.tasks.length === 1,
       'concurrent stale requests must reuse one background refresh');
     releaseRefresh();
     await flush(staleContext);
@@ -256,7 +346,7 @@ async function flush(context) {
       compute,
       { cache, now: () => now + 200 },
     );
-    assert(await fresh.text() === 'body-2' && fresh.headers.get('etag') === '"etag-2"',
+    assert(await fresh.text() === configJson('body-2') && fresh.headers.get('etag') === '"etag-2"',
       'the refreshed response must become the next cache hit');
 
     now += 40000;
@@ -266,7 +356,7 @@ async function flush(context) {
       compute,
       { cache, now: () => now },
     );
-    assert(await staleAgain.text() === 'body-2',
+    assert(await staleAgain.text() === configJson('body-2'),
       'a second expired entry must also serve stale before revalidation');
     await flush(staleContext);
     const refreshAgain = await serveConfigWithEdgeCache(
@@ -275,7 +365,7 @@ async function flush(context) {
       compute,
       { cache, now: () => now + 1 },
     );
-    assert(await refreshAgain.text() === 'body-3',
+    assert(await refreshAgain.text() === configJson('body-3'),
       'background refresh state must be released after a completed refresh');
   }
 
@@ -289,7 +379,7 @@ async function flush(context) {
       calls++;
       assert(requestOverride instanceof Request, 'config compute must receive a Request');
       seenRequests.push(requestOverride);
-      return new Response('cacheable-body-' + calls, {
+      return new Response(configJson('cacheable-body-' + calls), {
         status: 200,
         headers: {
           ETag: '"etag-' + calls + '"',
@@ -345,7 +435,7 @@ async function flush(context) {
       { cache, now: () => now + 100 },
     );
     assert(refreshed.status === 200
-      && await refreshed.text() === 'cacheable-body-2'
+      && await refreshed.text() === configJson('cacheable-body-2')
       && refreshed.headers.get('etag') === '"etag-2"',
     'unconditional background refresh must replace an expired cache entry');
     assert(calls === 2, 'refreshed conditional cache entry must become a fresh cache hit');
@@ -356,7 +446,7 @@ async function flush(context) {
     const context = createContext();
     let now = 1000;
     let calls = 0;
-    const compute = async () => new Response('day-old-body-' + (++calls), {
+    const compute = async () => new Response(configJson('day-old-body-' + (++calls)), {
       status: 200,
       headers: { ETag: '"day-' + calls + '"' },
     });
@@ -368,7 +458,7 @@ async function flush(context) {
       { cache, now: () => now },
     );
     await flush(context);
-    now += 12 * 60 * 60 * 1000;
+    now += 2 * 60 * 1000;
 
     const stale = await serveConfigWithEdgeCache(
       new Request('https://box.example/config-full.json'),
@@ -376,8 +466,8 @@ async function flush(context) {
       compute,
       { cache, now: () => now },
     );
-    assert(stale.status === 200 && await stale.text() === 'day-old-body-1',
-      'config edge cache must still serve the last good body after long idle');
+    assert(stale.status === 200 && await stale.text() === configJson('day-old-body-1'),
+      'config edge cache must serve the last good body inside the stale window');
     await flush(context);
     assert(calls === 2, 'long-idle config cache must refresh in the background');
 
@@ -387,7 +477,7 @@ async function flush(context) {
       compute,
       { cache, now: () => now + 100 },
     );
-    assert(await fresh.text() === 'day-old-body-2',
+    assert(await fresh.text() === configJson('day-old-body-2'),
       'background refresh after long idle must replace the stale config');
   }
 
@@ -398,7 +488,7 @@ async function flush(context) {
     let calls = 0;
     const compute = async () => {
       calls++;
-      return new Response('expired-body-' + calls, {
+      return new Response(configJson('expired-body-' + calls), {
         status: 200,
         headers: { ETag: '"expired-' + calls + '"' },
       });
@@ -418,7 +508,7 @@ async function flush(context) {
       compute,
       { cache, now: () => now, ttlMs: 1000, staleWhileRevalidateMs: 2000 },
     );
-    assert(calls === 2 && await expired.text() === 'expired-body-2',
+    assert(calls === 2 && await expired.text() === configJson('expired-body-2'),
       'entries past the stale window must block for a synchronous refresh');
   }
 
@@ -452,7 +542,36 @@ async function flush(context) {
       { cache },
     );
     assert(nonCacheable.status === 200 && calls === 5 && cache.entries.size === 0,
-      'non-config routes must bypass edge cache');
+      'single live source routes must bypass edge cache unless CF explicitly enables them');
+
+    for (const body of ['', 'not-json', '{"sites":[]}', '{"sites":null}', '[]']) {
+      const invalidCache = new MemoryEdgeCache();
+      let invalidCalls = 0;
+      const invalid = await serveConfigWithEdgeCache(
+        new Request('https://box.example/'),
+        context,
+        async () => {
+          invalidCalls++;
+          return new Response(body, { status: 200 });
+        },
+        { cache: invalidCache },
+      );
+      await flush(context);
+      assert(invalid.status === 200 && invalidCalls === 1 && invalidCache.entries.size === 0,
+        'non-deliverable config body must be returned without being cached: ' + JSON.stringify(body));
+      await serveConfigWithEdgeCache(
+        new Request('https://box.example/'),
+        context,
+        async () => {
+          invalidCalls++;
+          return new Response(configJson('recovered'), { status: 200 });
+        },
+        { cache: invalidCache },
+      );
+      await flush(context);
+      assert(invalidCalls === 2 && invalidCache.entries.size === 1,
+        'non-deliverable config body must not poison later requests');
+    }
   }
 
   {
@@ -634,6 +753,122 @@ async function flush(context) {
   }
 
   {
+    const cache = new MemoryEdgeCache();
+    const context = createContext();
+    const now = Date.now();
+    const legacyUrl = 'https://tvbox.example/config-full.json';
+    const legacyBody = configJson('legacy-poison');
+    cache.entries.set(legacyUrl, new Response(legacyBody, {
+      status: 200,
+      headers: {
+        'Content-Type': 'application/json; charset=utf-8',
+        'X-TVBox-Edge-Cached-At': String(now),
+        'Cache-Control': 'public, max-age=86430',
+      },
+    }));
+    const originalCaches = global.caches;
+    let kvReads = 0;
+    try {
+      global.caches = { default: cache };
+      const env = {
+        TVBOX_KV: {
+          async get() {
+            kvReads++;
+            return null;
+          },
+          async put() {},
+          async list() { return { keys: [], list_complete: true }; },
+          async delete() {},
+        },
+      };
+      const response = await cfWorker.fetch(
+        new Request('https://tvbox.example/config-full.json'),
+        env,
+        context,
+      );
+      assert(kvReads > 0 && response.status !== 200
+        && !(await response.text()).includes('legacy-poison'),
+      'versioned edge cache must ignore an unscoped legacy cache entry');
+    } finally {
+      if (originalCaches === undefined) delete global.caches;
+      else global.caches = originalCaches;
+    }
+  }
+
+  {
+    const cache = new MemoryEdgeCache();
+    const context = createContext();
+    const now = Date.now();
+    cache.entries.set(
+      configCacheKey('https://tvbox.example/config-full.json'),
+      new Response('{"sites":[]}', {
+        status: 200,
+        headers: {
+          'Content-Type': 'application/json; charset=utf-8',
+          'X-TVBox-Edge-Cached-At': String(now),
+          'Cache-Control': 'public, max-age=86430',
+        },
+      }),
+    );
+    let calls = 0;
+    const recovered = await serveConfigWithEdgeCache(
+      new Request('https://tvbox.example/config-full.json'),
+      context,
+      async () => {
+        calls++;
+        return new Response(configJson('recovered-from-empty'), { status: 200 });
+      },
+      { cache, now: () => now + 1000 },
+    );
+    assert(calls === 1 && await recovered.text() === configJson('recovered-from-empty'),
+      'a fresh cached empty-sites response must be discarded and recomputed');
+    await flush(context);
+    assert(cache.entries.has(configCacheKey('https://tvbox.example/config-full.json')),
+      'recomputed config must replace a cached empty-sites response');
+  }
+
+  {
+    const cache = new MemoryEdgeCache();
+    const context = createContext();
+    let now = 1000;
+    let calls = 0;
+    const compute = async () => {
+      calls++;
+      if (calls === 2) return new Response('{"sites":[]}', { status: 200 });
+      return new Response(configJson('valid-' + calls), {
+        status: 200,
+        headers: { ETag: '"valid-' + calls + '"' },
+      });
+    };
+    await serveConfigWithEdgeCache(
+      new Request('https://box.example/config-full.json'),
+      context,
+      compute,
+      { cache, now: () => now },
+    );
+    await flush(context);
+    now += 31000;
+    const stale = await serveConfigWithEdgeCache(
+      new Request('https://box.example/config-full.json'),
+      context,
+      compute,
+      { cache, now: () => now },
+    );
+    assert(await stale.text() === configJson('valid-1'),
+      'stale valid config must be served while background refresh runs');
+    await flush(context);
+    assert(calls === 2, 'empty background refresh must not overwrite a valid cached config');
+    const afterRefresh = await serveConfigWithEdgeCache(
+      new Request('https://box.example/config-full.json'),
+      context,
+      compute,
+      { cache, now: () => now + 100 },
+    );
+    assert(await afterRefresh.text() === configJson('valid-1'),
+      'cached valid config must remain available after an empty refresh');
+  }
+
+  {
     const cache = {
       async match() {
         return undefined;
@@ -649,12 +884,279 @@ async function flush(context) {
     const response = await serveConfigWithEdgeCache(
       new Request('https://box.example/'),
       context,
-      async () => new Response('{"sites":[]}', { status: 200 }),
+      async () => new Response(configJson('write-failure'), { status: 200 }),
       { cache },
     );
     await flush(context);
-    assert(response.status === 200 && await response.text() === '{"sites":[]}',
+    assert(response.status === 200 && await response.text() === configJson('write-failure'),
       'cache write failures must not fail config delivery');
+  }
+
+  {
+    const cache = new MemoryEdgeCache();
+    const context = createContext();
+    let now = 1000;
+    let calls = 0;
+    const bodyText = '{"sites":[{"key":"streamed-source"}]}';
+    const bodyBytes = Buffer.from(bodyText, 'utf8');
+    const compute = async () => {
+      calls++;
+      const stream = new ReadableStream({
+        start(controller) {
+          controller.enqueue(bodyBytes.subarray(0, 11));
+          controller.enqueue(bodyBytes.subarray(11));
+          controller.close();
+        },
+      });
+      return new Response(stream, {
+        status: 200,
+        headers: {
+          'Content-Type': 'application/json; charset=utf-8',
+          ETag: '"streamed-etag"',
+          'Content-Disposition': 'attachment; filename="tvbox-config-full.json"',
+          'Access-Control-Allow-Origin': '*',
+          'Cache-Control': 'public, max-age=30, stale-while-revalidate=60',
+        },
+      });
+    };
+
+    const first = await serveConfigWithEdgeCache(
+      new Request('https://box.example/config-full.json'),
+      context,
+      compute,
+      { cache, now: () => now },
+    );
+    assert(first.status === 200 && await first.text() === bodyText,
+      'buffered streaming config must still return its complete body');
+    assert(first.headers.get('content-length') === String(bodyBytes.byteLength),
+      'buffered streaming config must expose its exact byte length');
+    await flush(context);
+    assert(calls === 1 && cache.entries.size === 1,
+      'buffered streaming config must be stored as one cache entry');
+    const stored = await cache.match(new Request(configCacheKey('https://box.example/config-full.json')));
+    assert(stored && await stored.text() === bodyText,
+      'stored streaming config must contain the complete body');
+    assert(stored.headers.get('content-length') === String(bodyBytes.byteLength),
+      'stored streaming config must keep the exact content length');
+
+    const hit = await serveConfigWithEdgeCache(
+      new Request('https://box.example/config-full.json'),
+      context,
+      compute,
+      { cache, now: () => now + 1000 },
+    );
+    assert(hit.status === 200 && await hit.text() === bodyText && calls === 1,
+      'buffered streaming config must be served from cache on the next request');
+    assert(hit.headers.get('content-length') === String(bodyBytes.byteLength),
+      'replayed cache body must expose its exact content length');
+    assert(hit.headers.get('etag') === '"streamed-etag"',
+      'replayed cache body must preserve ETag');
+    assert(hit.headers.get('content-disposition') === 'attachment; filename="tvbox-config-full.json"',
+      'replayed cache body must preserve the download header');
+    assert(hit.headers.get('access-control-allow-origin') === '*',
+      'replayed cache body must preserve CORS');
+
+    const notModified = await serveConfigWithEdgeCache(
+      new Request('https://box.example/config-full.json', {
+        headers: { 'If-None-Match': '"streamed-etag"' },
+      }),
+      context,
+      compute,
+      { cache, now: () => now + 2000 },
+    );
+    assert(notModified.status === 304 && await notModified.text() === '',
+      'buffered cache hits must still support conditional 304 responses');
+    assert(notModified.headers.get('content-length') === null,
+      'conditional 304 responses must omit the stored body length');
+  }
+
+  {
+    const cache = new MemoryEdgeCache();
+    const context = createContext();
+    let calls = 0;
+    const oversizedBody = 'x'.repeat(1024);
+    const firstResponse = await serveConfigWithEdgeCache(
+      new Request('https://box.example/'),
+      context,
+      () => {
+        calls++;
+        return new Response(oversizedBody, {
+          status: 200,
+          headers: { 'Content-Length': String(Buffer.byteLength(oversizedBody, 'utf8')) },
+        });
+      },
+      { cache, maxBodyBytes: 512 },
+    );
+    assert(await firstResponse.text() === oversizedBody,
+      'responses above the buffer limit must pass through completely');
+    const oversizedStream = await serveConfigWithEdgeCache(
+      new Request('https://box.example/index.json'),
+      context,
+      () => {
+        return new Response(new ReadableStream({
+          start(controller) {
+            controller.enqueue(Buffer.from('x'.repeat(400), 'utf8'));
+            controller.enqueue(Buffer.from('x'.repeat(400), 'utf8'));
+            controller.enqueue(Buffer.from('x'.repeat(224), 'utf8'));
+            controller.close();
+          },
+        }), { status: 200 });
+      },
+      { cache, maxBodyBytes: 512 },
+    );
+    assert(await oversizedStream.text() === oversizedBody,
+      'streaming responses above the buffer limit must pass through completely');
+    cache.entries.set(configCacheKey('https://box.example/config-full.json'), new Response(oversizedBody, {
+      status: 200,
+      headers: {
+        'X-TVBox-Edge-Cached-At': '1000',
+        'Content-Length': String(Buffer.byteLength(oversizedBody, 'utf8')),
+      },
+    }));
+    const oversizedCached = await serveConfigWithEdgeCache(
+      new Request('https://box.example/config-full.json'),
+      context,
+      () => {
+        calls++;
+        return new Response(configJson('fresh-fallback'), { status: 200 });
+      },
+      { cache, maxBodyBytes: 512, now: () => 2000 },
+    );
+    assert(await oversizedCached.text() === configJson('fresh-fallback'),
+      'an oversized stored entry must be discarded and recomputed');
+    await flush(context);
+    assert(calls === 2 && cache.entries.size === 1
+      && cache.entries.has(configCacheKey('https://box.example/config-full.json'))
+      && await cache.entries.get(configCacheKey('https://box.example/config-full.json')).text()
+        === configJson('fresh-fallback'),
+      'discarded oversized entries must be replaced by a valid cacheable response');
+  }
+
+  {
+    const cache = new MemoryEdgeCache();
+    const context = createContext();
+    let now = 1000;
+    let calls = 0;
+    const bodyText = '央视,#genre#\nCCTV-1,https://live.example/cctv1.m3u\n';
+    let rootBodyText = '';
+    const liveCompute = async (request) => {
+      calls++;
+      const authPrefix = new URL(request.url).pathname.startsWith('/auth/code-a/')
+        ? 'https://tvbox.example/auth/code-a'
+        : 'https://tvbox.example';
+      const responseBody = bodyText.replaceAll('https://live.example', authPrefix + '/live-proxy');
+      if (!authPrefix.endsWith('/code-a')) rootBodyText = responseBody;
+      return new Response(responseBody, {
+        status: 200,
+        headers: {
+          'Content-Type': 'text/plain; charset=utf-8',
+          'Cache-Control': 'public, max-age=60, stale-while-revalidate=300',
+          'Access-Control-Allow-Origin': '*',
+          'X-Live-Source-State': 'ready',
+          'X-Live-Source-Filtered': '1',
+          'X-Live-Source-Cache': 'miss',
+        },
+      });
+    };
+
+    const first = await serveConfigWithEdgeCache(
+      new Request('https://tvbox.example/live/abc?client=1'),
+      context,
+      liveCompute,
+      { cache, now: () => now, cacheLiveSourceEntries: true },
+    );
+    assert(first.status === 200 && calls === 1,
+      'CF live source cache must compute the first source request');
+    await first.text();
+    await flush(context);
+    assert(cache.entries.size === 1,
+      'ready CF single live source responses must enter the edge cache');
+
+    const hit = await serveConfigWithEdgeCache(
+      new Request('https://tvbox.example/live/abc?client=2'),
+      context,
+      liveCompute,
+      { cache, now: () => now + 59000, cacheLiveSourceEntries: true },
+    );
+    assert(hit.status === 200 && calls === 1,
+      'fresh CF live source cache hits must not recompute');
+    assert(await hit.text() === rootBodyText,
+      'fresh CF live source cache hits must preserve the body');
+    assert(hit.headers.get('content-length') === String(Buffer.byteLength(rootBodyText, 'utf8')),
+      'fresh CF live source cache hits must expose the exact content length');
+    assert(hit.headers.get('cache-control') === 'public, max-age=60, stale-while-revalidate=300',
+      'fresh CF live source cache hits must preserve the client cache policy');
+
+    const authHit = await serveConfigWithEdgeCache(
+      new Request('https://tvbox.example/auth/code-a/live/abc'),
+      context,
+      liveCompute,
+      { cache, now: () => now + 59000, cacheLiveSourceEntries: true },
+    );
+    assert(authHit.status === 200 && calls === 2,
+      'different auth prefixes must not share a live source edge cache entry');
+    const authBody = await authHit.text();
+    assert(authBody.includes('https://tvbox.example/auth/code-a/live-proxy'),
+      'auth-prefixed live source caches must preserve their rewritten content');
+    assert(!authBody.includes('https://tvbox.example/live-proxy'),
+      'auth-prefixed live source cache hits must not leak root proxy URLs');
+    assert(cache.entries.size === 2,
+      'auth and root live source paths must be stored separately');
+  }
+
+  {
+    const cache = new MemoryEdgeCache();
+    const context = createContext();
+    const now = Date.now();
+    const body = '央视,#genre#\nCCTV-1,https://live.example/cctv1.m3u\n';
+    const hitUrl = 'https://tvbox.example/live/abc123';
+    cache.entries.set(configCacheKey(hitUrl), new Response(body, {
+      status: 200,
+      headers: {
+        'Content-Type': 'text/plain; charset=utf-8',
+        'Cache-Control': 'public, max-age=60, stale-while-revalidate=300',
+        ETag: '"live-edge-hit"',
+        'Content-Length': String(Buffer.byteLength(body, 'utf8')),
+        'X-Live-Source-State': 'ready',
+        'X-Live-Source-Filtered': '1',
+        'X-Live-Source-Cache': 'miss',
+        'X-TVBox-Origin-Cache-Control': 'public, max-age=60, stale-while-revalidate=300',
+        'X-TVBox-Edge-Cached-At': String(now),
+      },
+    }));
+    const originalCaches = global.caches;
+    try {
+      global.caches = { default: cache };
+      const env = {
+        get TVBOX_KV() {
+          throw new Error('KV must not be accessed on a Worker single-live-source cache HIT');
+        },
+      };
+      const response = await cfWorker.fetch(
+        new Request(hitUrl),
+        env,
+        context,
+      );
+      assert(response.status === 200 && await response.text() === body,
+        'CF Worker must serve a ready single live source directly from its edge cache');
+      assert(response.headers.get('content-length') === String(Buffer.byteLength(body, 'utf8')),
+        'CF Worker single live source cache hits must keep the exact content length');
+      assert(response.headers.get('x-live-source-state') === 'ready',
+        'CF Worker single live source cache hits must preserve X-Live-Source-State');
+      assert(response.headers.get('x-live-source-filtered') === '1',
+        'CF Worker single live source cache hits must preserve X-Live-Source-Filtered');
+      assert(response.headers.get('cache-control') === 'public, max-age=60, stale-while-revalidate=300',
+        'CF Worker single live source cache hits must restore the client cache policy');
+      assert(response.headers.get('x-tvbox-edge-cached-at') === null
+        && response.headers.get('x-tvbox-origin-cache-control') === null,
+      'CF Worker single live source cache hits must strip internal cache metadata');
+      await flush(context);
+      assert(context.tasks.length === 0,
+        'CF Worker fresh single live source cache hits must not schedule KV refresh work');
+    } finally {
+      if (originalCaches === undefined) delete global.caches;
+      else global.caches = originalCaches;
+    }
   }
 
   console.log('regression: config edge cache checks passed');

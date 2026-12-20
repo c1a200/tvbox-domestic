@@ -76,25 +76,59 @@ function hasRemoteJar(site: TVBoxSite, globalSpider?: string): boolean {
   return !!siteJarString(site, globalSpider);
 }
 
-async function fetchJarProbe(url: string, timeoutMs = JAR_PROBE_TIMEOUT_MS): Promise<{ result: 'ok'|'error'|'timeout'; speedMs: number|null; status?: number; bytes?: Uint8Array; message?: string }> {
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
-  const started = Date.now();
-  try {
-    const resp = await fetch(url, { headers: { 'User-Agent': 'okhttp/3.12.0' }, signal: controller.signal, redirect: 'follow' });
-    const status = resp.status;
-    if (!resp.ok) return { result: 'error', speedMs: null, status, message: 'HTTP ' + status };
-    const contentLength = Number(resp.headers.get('content-length') || 0);
-    if (contentLength > JAR_PROBE_MAX_BYTES) return { result: 'error', speedMs: null, status, message: 'size-limit' };
-    const bytes = new Uint8Array(await resp.arrayBuffer());
-    if (bytes.byteLength <= 0 || bytes.byteLength > JAR_PROBE_MAX_BYTES) return { result: 'error', speedMs: null, status, message: 'size-invalid' };
-    return { result: 'ok', speedMs: Date.now() - started, status, bytes };
-  } catch (error: unknown) {
-    const aborted = error instanceof Error && error.name === 'AbortError';
-    return { result: aborted ? 'timeout' : 'error', speedMs: null, message: error instanceof Error ? error.message : String(error) };
-  } finally {
-    clearTimeout(timer);
+export interface JarProbeFetchResult {
+  result: 'ok' | 'error' | 'timeout';
+  speedMs: number | null;
+  status?: number;
+  bytes?: Uint8Array;
+  message?: string;
+}
+
+export async function fetchJarProbe(url: string, timeoutMs = JAR_PROBE_TIMEOUT_MS): Promise<JarProbeFetchResult> {
+  const deadline = Date.now() + timeoutMs;
+  let last: JarProbeFetchResult = { result: 'timeout', speedMs: null, message: 'timeout' };
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) return last;
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), remaining);
+    const started = Date.now();
+    try {
+      const resp = await fetch(url, { headers: { 'User-Agent': 'okhttp/3.12.0' }, signal: controller.signal, redirect: 'follow' });
+      const status = resp.status;
+      if (!resp.ok) {
+        try {
+          await resp.body?.cancel();
+        } catch {
+          // Error response body is not needed.
+        }
+        const transient = status === 408 || status === 429 || status >= 500;
+        last = { result: 'error', speedMs: null, status, message: 'HTTP ' + status };
+        if (transient && attempt === 0 && Date.now() < deadline) continue;
+        return last;
+      }
+      const contentLength = Number(resp.headers.get('content-length') || 0);
+      if (contentLength > JAR_PROBE_MAX_BYTES) {
+        try {
+          await resp.body?.cancel();
+        } catch {}
+        return { result: 'error', speedMs: null, status, message: 'size-limit' };
+      }
+      const bytes = new Uint8Array(await resp.arrayBuffer());
+      if (bytes.byteLength <= 0 || bytes.byteLength > JAR_PROBE_MAX_BYTES) {
+        return { result: 'error', speedMs: null, status, message: 'size-invalid' };
+      }
+      return { result: 'ok', speedMs: Date.now() - started, status, bytes };
+    } catch (error: unknown) {
+      const aborted = error instanceof Error && error.name === 'AbortError';
+      last = { result: aborted ? 'timeout' : 'error', speedMs: null, message: error instanceof Error ? error.message : String(error) };
+      if (!aborted && attempt === 0 && Date.now() < deadline) continue;
+      return last;
+    } finally {
+      clearTimeout(timer);
+    }
   }
+  return last;
 }
 
 function previousJarProbe(entry: SearchQualityEntry | undefined): JarProbeResult | null {

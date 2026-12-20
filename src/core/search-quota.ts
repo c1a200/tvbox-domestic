@@ -776,6 +776,7 @@ export interface ParseHealthReport {
   timeouts: number;
   httpErrors: number;
   networkErrors: number;
+  invalidBodies: number;
   failedProbe?: boolean;
   kept: number;
   removedNames: string[];
@@ -794,12 +795,123 @@ function isProbeableParse(parse: TVBoxParse): boolean {
   return typeof parse.url === 'string' && /^https?:\/\//i.test(parse.url);
 }
 
+const PARSE_BODY_MAX_BYTES = 64 * 1024;
+const PARSE_ERROR_PAGE_MARKERS = [
+  '江湖路远，后会无期',
+  '资源搜索 - 云解析',
+  '江湖路远 · 后会有期',
+  '禁用/关闭站点',
+  '网站建设中',
+  '域名出售',
+  'domain for sale',
+  '404 Not Found',
+  'Welcome to nginx',
+];
+
+async function readResponseTextLimited(response: Response, maxBytes = PARSE_BODY_MAX_BYTES): Promise<string> {
+  const body = response.body;
+  if (!body || typeof body.getReader !== 'function') return '';
+  const reader = body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    while (total < maxBytes) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value || value.byteLength === 0) continue;
+      const remaining = maxBytes - total;
+      const slice = value.byteLength > remaining ? value.subarray(0, remaining) : value;
+      chunks.push(slice);
+      total += slice.byteLength;
+      if (slice.byteLength < value.byteLength) break;
+    }
+  } finally {
+    try {
+      await reader.cancel();
+    } catch {
+      // Reading the probe body is best effort.
+    }
+  }
+  const merged = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    merged.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return new TextDecoder('utf-8').decode(merged);
+}
+
+function parseBodyInvalidReason(body: string): 'empty-body' | 'placeholder-page' | null {
+  const trimmed = body.trim();
+  if (!trimmed) return 'empty-body';
+  const lower = trimmed.toLowerCase();
+  if (PARSE_ERROR_PAGE_MARKERS.some((marker) => lower.includes(marker.toLowerCase()))) {
+    return 'placeholder-page';
+  }
+  return null;
+}
+
+type ParseProbeOutcome =
+  | { kind: 'response'; status: number; invalidReason?: 'empty-body' | 'placeholder-page' }
+  | { kind: 'timeout' }
+  | { kind: 'network' };
+
+async function probeParseOnce(url: string, deadline: number): Promise<ParseProbeOutcome> {
+  const remaining = deadline - Date.now();
+  if (remaining <= 0) return { kind: 'timeout' };
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), remaining);
+  try {
+    const response = await fetch(url, {
+      method: 'GET',
+      redirect: 'follow',
+      signal: controller.signal,
+      headers: { 'User-Agent': 'okhttp/3.12.13' },
+    });
+    const status = response.status;
+    if (status >= 200 && status < 400) {
+      let body = '';
+      try {
+        body = await readResponseTextLimited(response);
+      } catch (error: unknown) {
+        try {
+          await response.body?.cancel();
+        } catch {
+          // Ignore body cleanup failure.
+        }
+        if (error instanceof Error && error.name === 'AbortError') {
+          return { kind: 'timeout' };
+        }
+        return { kind: 'network' };
+      }
+      const invalidReason = parseBodyInvalidReason(body);
+      return invalidReason
+        ? { kind: 'response', status, invalidReason }
+        : { kind: 'response', status };
+    }
+    try {
+      await response.body?.cancel();
+    } catch {
+      // Response body is not needed for non-2xx probes.
+    }
+    return { kind: 'response', status };
+  } catch (error: unknown) {
+    if (error instanceof Error && error.name === 'AbortError') {
+      return { kind: 'timeout' };
+    }
+    return { kind: 'network' };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 /**
  * 探测解析器入口，剔除明确失效项，并按响应时间排序后限制发布数量。
  *
  * 客户端会逐个初始化 parses；一个 8 秒超时就会直接拖慢首屏。这里主动探测并
  * 移除超时、网络错误和明确的 4xx/5xx，保留 401/403/429，避免把临时受限的
- * 解析器永久删掉。无法探测的非 HTTP 项仍会保留，排在健康项之后。
+ * 解析器永久删掉。HTTP 200 但正文为空或命中占位/错误页特征的入口也视为失效。
+ * 无法探测的非 HTTP 项仍会保留，排在健康项之后。
  */
 export async function probeAndPruneParses(
   parses: TVBoxParse[],
@@ -815,6 +927,7 @@ export async function probeAndPruneParses(
   let timeouts = 0;
   let httpErrors = 0;
   let networkErrors = 0;
+  let invalidBodies = 0;
   let cursor = 0;
 
   // Cloudflare Worker 的子请求在批量探测时可能整体失败（DNS/出口/WAF 等）。
@@ -830,33 +943,39 @@ export async function probeAndPruneParses(
     while (cursor < candidates.length) {
       const parse = candidates[cursor++];
       const startedAt = Date.now();
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), timeoutMs);
+      const deadline = startedAt + timeoutMs;
       let keep = false;
-      try {
-        const response = await fetch(parse.url, {
-          method: 'GET',
-          redirect: 'follow',
-          signal: controller.signal,
-          headers: { 'User-Agent': 'okhttp/3.12.13' },
-        });
-        await response.body?.cancel();
-        const status = response.status;
-        definitiveResponses++;
-        keep = (status >= 200 && status < 400) || status === 401 || status === 403 || status === 429;
-        // 401/403/429 可能是地区限制、鉴权或临时限流，不能据此永久删除。
-        // 其他 4xx/5xx 是已证实的失效入口，保留在 keep=false 分支等待剔除。
-        if (!keep) httpErrors++;
-      } catch (error: unknown) {
-        if (error instanceof Error && error.name === 'AbortError') {
-          timeouts++;
-        } else {
-          networkErrors++;
-        }
-      } finally {
-        clearTimeout(timer);
-        results.push({ parse, ms: Date.now() - startedAt, keep });
+      let outcome = await probeParseOnce(parse.url, deadline);
+      const transient = outcome.kind === 'network'
+        || (outcome.kind === 'response'
+          && (outcome.status === 408 || outcome.status === 429 || outcome.status >= 500));
+      if (transient && Date.now() < deadline) {
+        outcome = await probeParseOnce(parse.url, deadline);
       }
+      if (outcome.kind === 'response') {
+        definitiveResponses++;
+        const status = outcome.status;
+        if (status >= 200 && status < 400) {
+          if (outcome.invalidReason) {
+            invalidBodies++;
+            keep = false;
+          } else {
+            keep = true;
+          }
+        } else if (status === 401 || status === 403 || status === 429) {
+          // 401/403/429 可能是地区限制、鉴权或临时限流，不能据此永久删除。
+          keep = true;
+        } else {
+          // 其他 4xx/5xx 是已证实的失效入口，保留在 keep=false 分支等待剔除。
+          httpErrors++;
+          keep = false;
+        }
+      } else if (outcome.kind === 'timeout') {
+        timeouts++;
+      } else {
+        networkErrors++;
+      }
+      results.push({ parse, ms: Date.now() - startedAt, keep });
     }
   });
 
@@ -881,10 +1000,11 @@ export async function probeAndPruneParses(
     parses: next,
     report: {
       probed: candidates.length,
-      removed: pruneDeadParses ? dead.length : 0,
+      removed: pruneDeadParses && !failedProbe ? dead.length : 0,
       timeouts,
       httpErrors,
       networkErrors,
+      invalidBodies,
       failedProbe,
       kept: next.length,
       removedNames: failedProbe ? [] : dead.map((result) => result.parse.name).filter(Boolean),

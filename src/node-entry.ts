@@ -25,7 +25,10 @@ import {
   JAR_PREFETCH_NODE_MAX_ENTRIES,
   KV_JAR_URL_INDEX,
   prefetchJarBinaries,
+  isMd5Key,
+  type JarEntry,
 } from './core/jar-proxy';
+import { validateJarBytes } from './core/jar-validation';
 import { runChannelProbe, isProbeEnabled } from './core/channel-probe';
 import {
   CHANNEL_PROBE_RESULT_VERSION,
@@ -96,15 +99,42 @@ if (proxyUrl) {
 
 // ─── 存储初始化（SQLite → JSON 降级）───────────────────
 
+function jarCacheDir(): string {
+  return path.resolve(process.env.DATA_DIR || path.join(process.cwd(), 'data'), 'jars');
+}
+
 function createJarBinaryWriter(): (key: string, bytes: Uint8Array) => Promise<void> {
-  const jarDir = path.resolve(process.env.DATA_DIR || path.join(process.cwd(), 'data'), 'jars');
+  const jarDir = jarCacheDir();
   return async (key: string, bytes: Uint8Array): Promise<void> => {
     await fs.promises.mkdir(jarDir, { recursive: true });
     const dest = path.join(jarDir, key + '.jar');
-    const tmp = dest + '.tmp';
-    await fs.promises.writeFile(tmp, Buffer.from(bytes));
-    await fs.promises.rename(tmp, dest);
+    const tmp = `${dest}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2)}.tmp`;
+    try {
+      await fs.promises.writeFile(tmp, Buffer.from(bytes));
+      await fs.promises.rename(tmp, dest);
+    } finally {
+      await fs.promises.unlink(tmp).catch(() => {});
+    }
   };
+}
+
+async function isLocalJarBinaryReady(entry: JarEntry): Promise<boolean> {
+  const dest = path.join(jarCacheDir(), `${entry.key}.jar`);
+  let bytes: Uint8Array;
+  try {
+    bytes = new Uint8Array(await fs.promises.readFile(dest));
+  } catch (error: unknown) {
+    if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') return false;
+    // 读取异常（权限/IO）不等于二进制损坏，保留 ready 交由下一轮复核。
+    throw error;
+  }
+  const validation = validateJarBytes(
+    bytes,
+    entry.md5 || (isMd5Key(entry.key) ? entry.key : null),
+  );
+  if (validation.valid) return true;
+  await fs.promises.unlink(dest).catch(() => {});
+  return false;
 }
 
 async function warmCachedJarBinaries(storage: Storage): Promise<void> {
@@ -117,6 +147,7 @@ async function warmCachedJarBinaries(storage: Storage): Promise<void> {
     console.log('[jar-proxy] Startup warm: ' + entries.length + ' cached type=3 JARs');
     await prefetchJarBinaries(storage, entries, {
       writeBinary: createJarBinaryWriter(),
+      isBinaryReady: isLocalJarBinaryReady,
       maxEntries: JAR_PREFETCH_NODE_MAX_ENTRIES,
     });
   } catch (error: unknown) {
@@ -220,8 +251,18 @@ function triggerLiveRebuildDeduped(storage: Storage, reason = 'request-recovery'
 
 // ─── 配置 ────────────────────────────────────────────────
 
+function isRenderRuntime(): boolean {
+  return Boolean(
+    process.env.RENDER
+    || process.env.RENDER_EXTERNAL_URL
+    || process.env.RENDER_SERVICE_ID
+    || process.env.RENDER_EXTERNAL_HOSTNAME,
+  );
+}
+
 async function buildConfig(port: number): Promise<AppConfig> {
-  const docker = isDocker();
+  const requestMode = isRenderRuntime();
+  const docker = !requestMode && isDocker();
   let lanIp = getLocalIp();
   let dockerMissingBaseUrl = false;
 
@@ -237,6 +278,8 @@ async function buildConfig(port: number): Promise<AppConfig> {
 
   const baseUrl = process.env.BASE_URL || `http://${lanIp || 'localhost'}:${port}`;
   return {
+    platform: 'node',
+    baseUrlMode: requestMode ? 'request' : 'local',
     adminToken: process.env.ADMIN_TOKEN,
     refreshToken: process.env.REFRESH_TOKEN,
     speedTimeoutMs: parseInt(process.env.SPEED_TIMEOUT_MS || '') || DEFAULT_SPEED_TIMEOUT_MS,
@@ -246,7 +289,7 @@ async function buildConfig(port: number): Promise<AppConfig> {
     speedTestBudgetMs: parseInt(process.env.SPEED_TEST_BUDGET_MS || '') || DEFAULT_SPEED_TEST_BUDGET_MS,
     cronSchedule: process.env.CRON_SCHEDULE || '0 5 * * *',
     qualityTimezone: process.env.QUALITY_TIMEZONE || 'Asia/Shanghai',
-    localBaseUrl: baseUrl.replace(/\/$/, ''),
+    ...(requestMode ? {} : { localBaseUrl: baseUrl.replace(/\/$/, '') }),
     dockerMissingBaseUrl,
     // 自动抓取（环境变量驱动）
     scrapeSourceUrl: process.env.SCRAPE_SOURCE_URL,
@@ -291,10 +334,12 @@ async function main() {
     started: boolean;
     running: boolean;
     completed: boolean;
+    status?: 'completed' | 'skipped' | 'running' | 'error';
     skipped?: boolean;
     timedOut?: boolean;
     runId?: string;
     startedAt?: string;
+    updatedAt?: string;
     phase?: string;
     elapsedMs?: number;
     message?: string;
@@ -317,13 +362,18 @@ async function main() {
     if (refreshRunning && phase.updatedAt > refreshStartedAt) {
       refreshLastPhase = phase.phase;
     }
+    const updatedAt = refreshRunning
+      ? new Date(Math.max(phase.updatedAt, refreshStartedAt)).toISOString()
+      : refreshLastResult?.updatedAt;
     return {
       started: false,
       running: refreshRunning,
       completed: false,
+      status: refreshRunning ? 'running' : refreshLastResult?.status,
       timedOut: refreshTimedOut || undefined,
       runId: refreshRunId || undefined,
       startedAt: refreshStartedAt ? new Date(refreshStartedAt).toISOString() : undefined,
+      updatedAt,
       phase: refreshLastPhase || undefined,
       elapsedMs: refreshStartedAt ? now - refreshStartedAt : undefined,
       message: refreshRunning
@@ -341,10 +391,12 @@ async function main() {
         started: false,
         running: true,
         completed: false,
+        status: 'skipped',
         skipped: true,
         timedOut: refreshTimedOut || undefined,
         runId: refreshRunId || undefined,
         startedAt: refreshStartedAt ? new Date(refreshStartedAt).toISOString() : undefined,
+        updatedAt: new Date().toISOString(),
         phase: refreshLastPhase || undefined,
         elapsedMs: runningResult.elapsedMs,
         message: 'Aggregation is already running',
@@ -388,21 +440,42 @@ async function main() {
       refreshLastPhase = 'aggregating';
       return runAggregation(storage, config, {
         writeBinary: createJarBinaryWriter(),
+        isBinaryReady: isLocalJarBinaryReady,
       });
     })();
 
     // 后台执行，不阻塞 HTTP 请求；状态接口负责报告真实完成/失败。
-    aggregation.then(() => {
+    aggregation.then((runResult) => {
       if (refreshRunId !== runId) return;
       refreshRunning = false;
       refreshTimedOut = false;
+      if (runResult.status === 'skipped') {
+        refreshLastPhase = 'skipped';
+        refreshLastResult = {
+          started: true,
+          running: false,
+          completed: false,
+          status: 'skipped',
+          skipped: true,
+          runId,
+          startedAt: new Date(startedAt).toISOString(),
+          updatedAt: new Date().toISOString(),
+          phase: 'skipped',
+          elapsedMs: Date.now() - startedAt,
+          message: `Refresh skipped (${runResult.reason})`,
+        };
+        console.log(`[aggregation] Skipped (${runResult.reason}) in ${Date.now() - startedAt}ms`);
+        return;
+      }
       refreshLastPhase = 'completed';
       refreshLastResult = {
         started: true,
         running: false,
         completed: true,
+        status: 'completed',
         runId,
         startedAt: new Date(startedAt).toISOString(),
+        updatedAt: new Date().toISOString(),
         phase: 'completed',
         elapsedMs: Date.now() - startedAt,
         message: 'Refresh completed',
@@ -418,8 +491,10 @@ async function main() {
         started: true,
         running: false,
         completed: false,
+        status: 'error',
         runId,
         startedAt: new Date(startedAt).toISOString(),
+        updatedAt: new Date().toISOString(),
         phase: refreshLastPhase || undefined,
         elapsedMs: Date.now() - startedAt,
         message: msg,
@@ -435,9 +510,11 @@ async function main() {
         started: true,
         running: true,
         completed: false,
+        status: 'running',
         timedOut: true,
         runId,
         startedAt: new Date(startedAt).toISOString(),
+        updatedAt: new Date().toISOString(),
         phase: refreshLastPhase || undefined,
         elapsedMs: Date.now() - startedAt,
         message: 'Aggregation is still running after the soft timeout',
@@ -450,8 +527,10 @@ async function main() {
       started: true,
       running: true,
       completed: false,
+      status: 'running',
       runId,
       startedAt: new Date(startedAt).toISOString(),
+      updatedAt: new Date().toISOString(),
       phase: refreshLastPhase,
       elapsedMs: 0,
       message: 'Refresh started in background',
@@ -924,7 +1003,7 @@ async function main() {
 
   let displayHost = 'localhost';
   try {
-    const u = new URL(config.localBaseUrl || '');
+    const u = new URL(config.localBaseUrl || process.env.RENDER_EXTERNAL_URL || '');
     displayHost = u.hostname;
   } catch { /* keep localhost */ }
 

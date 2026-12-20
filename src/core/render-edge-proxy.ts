@@ -5,9 +5,6 @@ import {
   type EdgeCacheExecutionContext,
 } from './config-edge-cache';
 
-export const DEFAULT_RENDER_EDGE_HOST = 'box.176111.xyz';
-export const DEFAULT_RENDER_UPSTREAM_ORIGIN = 'https://box666.onrender.com';
-export const DEFAULT_TVGATE_UPSTREAM_ORIGIN = 'https://tvgate.onrender.com';
 const RENDER_WARMUP_PATH = '/version';
 const TVGATE_WARMUP_PATH = '/healthz';
 const RENDER_WARMUP_TIMEOUT_MS = 25000;
@@ -75,25 +72,58 @@ export interface RenderWarmupOptions {
   timeoutMs?: number;
 }
 
-function normalizeOrigin(origin: string): string {
-  return origin.replace(/\/+$/, '');
+export function normalizeOrigin(origin: string | undefined): string {
+  return (origin || '').trim().replace(/\/+$/, '');
+}
+
+export function parseOrigin(
+  origin: string | undefined,
+  optionName: string,
+): string {
+  const normalized = normalizeOrigin(origin);
+  if (!normalized) {
+    throw new Error(`${optionName} is not configured`);
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(normalized);
+  } catch {
+    throw new Error(`${optionName} must be a valid http(s) origin`);
+  }
+  if (
+    (parsed.protocol !== 'http:' && parsed.protocol !== 'https:')
+    || parsed.username
+    || parsed.password
+    || (parsed.pathname && parsed.pathname !== '/')
+    || parsed.search
+    || parsed.hash
+  ) {
+    throw new Error(`${optionName} must be a valid http(s) origin`);
+  }
+  return parsed.origin;
 }
 
 export async function warmRenderUpstream(
   options: RenderWarmupOptions = {},
 ): Promise<boolean> {
-  const upstreamOrigin = normalizeOrigin(
-    options.upstreamOrigin || DEFAULT_RENDER_UPSTREAM_ORIGIN,
-  );
+  let upstreamOrigin: string;
+  try {
+    upstreamOrigin = parseOrigin(options.upstreamOrigin, 'Render upstream origin');
+  } catch {
+    return false;
+  }
   return warmUpstreamEndpoint(`${upstreamOrigin}${RENDER_WARMUP_PATH}`, options);
 }
 
 export async function warmTvgateUpstream(
   options: RenderWarmupOptions = {},
 ): Promise<boolean> {
-  const upstreamOrigin = normalizeOrigin(
-    options.upstreamOrigin || DEFAULT_TVGATE_UPSTREAM_ORIGIN,
-  );
+  let upstreamOrigin: string;
+  try {
+    upstreamOrigin = parseOrigin(options.upstreamOrigin, 'TVGate upstream origin');
+  } catch {
+    return false;
+  }
   return warmUpstreamEndpoint(`${upstreamOrigin}${TVGATE_WARMUP_PATH}`, options);
 }
 
@@ -117,24 +147,6 @@ async function warmUpstreamEndpoint(
     return false;
   } finally {
     clearTimeout(timer);
-  }
-}
-
-export function isRenderEdgeHostname(
-  hostname: string,
-  expected = DEFAULT_RENDER_EDGE_HOST,
-): boolean {
-  return hostname.trim().toLowerCase().replace(/\.$/, '') === expected;
-}
-
-export function isRenderEdgeRequest(
-  request: Request,
-  expectedHost = DEFAULT_RENDER_EDGE_HOST,
-): boolean {
-  try {
-    return isRenderEdgeHostname(new URL(request.url).hostname, expectedHost);
-  } catch {
-    return false;
   }
 }
 
@@ -208,6 +220,25 @@ function sanitizeUpstreamHeaders(
   return headers;
 }
 
+function rewriteConfigOrigins(body: string, upstreamOrigin: string, publicOrigin: string): string {
+  const escapedOrigin = upstreamOrigin.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const originPattern = new RegExp(`${escapedOrigin}(?=$|[/?#"\\\\\\s])`, 'g');
+  const rewrite = (value: string) => value.replace(originPattern, () => publicOrigin);
+  try {
+    let changed = false;
+    const config = JSON.parse(body, (_key, value) => {
+      if (typeof value !== 'string') return value;
+      const rewritten = rewrite(value);
+      changed ||= rewritten !== value;
+      return rewritten;
+    });
+    return changed ? JSON.stringify(config) : body;
+  } catch {
+    // Aggregate live routes return plain text rather than JSON.
+    return rewrite(body);
+  }
+}
+
 async function fetchRenderUpstream(
   request: Request,
   upstreamOrigin: string,
@@ -220,9 +251,9 @@ async function fetchRenderUpstream(
   let upstreamResponse: Response;
   try {
     upstreamResponse = await fetchImpl(upstreamRequest);
-  } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
-    console.warn('[render-edge] upstream fetch failed:', message);
+  } catch {
+    // Do not log error.message: it can include the configured upstream origin.
+    console.warn('[render-edge] upstream fetch failed');
     return new Response('Render upstream unavailable', {
       status: 502,
       statusText: 'Bad Gateway',
@@ -239,6 +270,25 @@ async function fetchRenderUpstream(
     upstreamOrigin,
     publicOrigin,
   );
+  const encoding = headers.get('content-encoding')?.toLowerCase();
+  if (configFetch && upstreamResponse.status === 200 && (!encoding || encoding === 'identity')) {
+    const body = await upstreamResponse.text();
+    const rewritten = rewriteConfigOrigins(body, upstreamOrigin, publicOrigin);
+    if (rewritten !== body) {
+      const bytes = new TextEncoder().encode(rewritten);
+      headers.set('content-length', String(bytes.byteLength));
+      // The origin's validator describes a different body after rewriting.
+      const digest = await crypto.subtle.digest('SHA-256', bytes);
+      const etag = Array.from(new Uint8Array(digest).slice(0, 16), (byte) => byte.toString(16).padStart(2, '0')).join('');
+      headers.set('etag', `"${etag}"`);
+      headers.delete('last-modified');
+    }
+    return new Response(rewritten, {
+      status: upstreamResponse.status,
+      statusText: upstreamResponse.statusText,
+      headers,
+    });
+  }
   return new Response(upstreamResponse.body, {
     status: upstreamResponse.status,
     statusText: upstreamResponse.statusText,
@@ -251,9 +301,22 @@ export async function handleRenderEdgeRequest(
   executionCtx: EdgeCacheExecutionContext,
   options: RenderEdgeProxyOptions = {},
 ): Promise<Response> {
-  const upstreamOrigin = normalizeOrigin(
-    options.upstreamOrigin || DEFAULT_RENDER_UPSTREAM_ORIGIN,
-  );
+  let upstreamOrigin: string;
+  try {
+    upstreamOrigin = parseOrigin(options.upstreamOrigin, 'Render upstream origin');
+  } catch (error) {
+    return new Response(
+      error instanceof Error ? error.message : 'Render edge proxy is not configured',
+      {
+        status: 503,
+        statusText: 'Service Unavailable',
+        headers: {
+          'Content-Type': 'text/plain; charset=utf-8',
+          'Cache-Control': 'no-store',
+        },
+      },
+    );
+  }
   const fetchImpl = options.fetchImpl || fetch;
 
   if (isConfigEdgeCacheableRequest(request)) {

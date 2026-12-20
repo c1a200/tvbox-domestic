@@ -5,6 +5,7 @@
   "scripts": {
     "dev:cf": "wrangler dev",
     "deploy": "node scripts/deploy.js",
+    "deploy:render-proxy": "node scripts/deploy.js wrangler.render-proxy.toml",
     "build:node": "node scripts/build.js",
     "build:apk": "node scripts/build-apk.js",
     "start": "node scripts/start.js",
@@ -21,6 +22,7 @@
     "check:routes": "node scripts/regression-routes.cjs",
     "check:edge-cache": "node scripts/regression-config-edge-cache.cjs",
     "check:render-proxy": "node scripts/regression-render-edge-proxy.cjs",
+    "check:deploy": "node scripts/regression-deploy.cjs",
     "check:live": "node scripts/regression-live-manifest.cjs",
     "check:dirty": "node scripts/regression-dirty-marker.cjs",
     "check:channel-quality": "node scripts/regression-channel-quality.cjs",
@@ -40,6 +42,7 @@
     "@types/node": "^22.0.0",
     "@types/node-cron": "^3.0.11",
     "esbuild": "^0.24.0",
+    "smol-toml": "1.9.1",
     "typescript": "^5.7.0",
     "wrangler": "^4.90.0"
   }
