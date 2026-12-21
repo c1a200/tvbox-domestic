@@ -278,6 +278,10 @@ KV 超时或不可用不会阻塞 Render 服务。
 | `CF_KV_TIMEOUT_MS` | Render 访问 Cloudflare KV 的超时 | `2500` |
 | `CF_KV_DERIVED_SYNC_INTERVAL_HOURS` | Render 派生输出自动同步周期，可显式设为 6 小时 | `24` |
 | `LIVE_MAINTENANCE_INTERVAL_HOURS` | CF 常规直播维护周期，可显式设为 6 小时 | `24` |
+| `UPSTREAM_SYNC_ENABLED` | 每次聚合前是否从另一个管理后台镜像源清单；源清单以本实例后台为准，默认关闭 | `false` |
+| `UPSTREAM_ADMIN_URL` | 可选的上游管理后台地址，仅在开启镜像同步时填写 | - |
+| `UPSTREAM_ADMIN_TOKEN` | 可选的上游管理后台令牌，仅在开启镜像同步时填写 | - |
+| `UPSTREAM_SYNC_TIMEOUT_MS` | 可选的上游管理请求超时 | `15000` |
 | `DATA_DIR` | 数据存储目录（Docker/本地） | `./data` |
 
 Render 的用户设置（包括直播屏蔽）即时尝试同步远程 KV；派生输出先写本地，
@@ -286,6 +290,7 @@ Render 的用户设置（包括直播屏蔽）即时尝试同步远程 KV；派�
 手动刷新立即执行，不受常规维护周期限制；屏蔽等用户设置仍即时尝试持久化。
 管理页聚合周期可直接输入小时数；同步和直播维护变量同样接受 1 到 8760 的任意整数小时，默认 24。
 这些限制不等于账号总额度上限，其他部署实例、用户保存和 CF 聚合仍会占用写入额度。
+开启上游镜像时，若三个远端列表同时为空且本实例已有源，会保留本地快照，避免误清空。
 
 ## License
 
