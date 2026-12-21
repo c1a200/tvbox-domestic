@@ -43,7 +43,7 @@ function remoteJarCandidate(raw: string | undefined): string | null {
   return trimmed;
 }
 
-function siteJarString(site: TVBoxSite, globalSpider?: string): string | null {
+export function siteJarString(site: TVBoxSite, globalSpider?: string): string | null {
   const own = typeof site.jar === 'string' ? site.jar.trim() : '';
   if (own) return remoteJarCandidate(own);
   // ext 在 type=3 中常是 Base64/JSON 配置而不是 JAR 地址。只有远程 URL
@@ -131,7 +131,7 @@ export async function fetchJarProbe(url: string, timeoutMs = JAR_PROBE_TIMEOUT_M
   return last;
 }
 
-function previousJarProbe(entry: SearchQualityEntry | undefined): JarProbeResult | null {
+export function previousJarProbe(entry: SearchQualityEntry | undefined): JarProbeResult | null {
   if (!entry || !entry.jarProbeResult) return null;
   return { key: entry.key, siteKey: entry.key, result: entry.jarProbeResult, speedMs: entry.jarSpeedMs ?? null, httpStatus: entry.jarHttpStatus, bytes: entry.jarBytes, md5Verified: entry.jarMd5Verified, zipValid: entry.jarZipValid, cached: entry.jarCached, probedAt: entry.jarProbedAt };
 }

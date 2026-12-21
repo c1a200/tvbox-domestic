@@ -640,13 +640,8 @@ ${sharedStyles}
       <div class="section-title" data-i18n="updateScheduleTitle">更新与质量计划</div>
       <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap">
         <label class="form-label" style="margin:0" data-i18n="aggregationInterval">聚合更新频率</label>
-        <select id="cronSelect" class="nt-input" style="width:auto;min-width:160px" onchange="toggleCronTimeVisibility()">
-          <option value="60" data-i18n-text="cronEvery1h">每 1 小时</option>
-          <option value="180" data-i18n-text="cronEvery3h">每 3 小时</option>
-          <option value="360" data-i18n-text="cronEvery6h">每 6 小时</option>
-          <option value="720" data-i18n-text="cronEvery12h">每 12 小时</option>
-          <option value="1440" data-i18n-text="cronEveryDay">每天一次</option>
-        </select>
+        <input type="number" id="cronSelect" class="nt-input" style="width:110px" min="1" max="8760" step="1" value="24" oninput="toggleCronTimeVisibility()">
+        <span data-i18n="intervalHoursUnit">小时</span>
         <label class="form-label" style="margin:0" data-i18n="cronTimeLabel">每日执行时刻</label>
         <input type="time" id="cronTimeInput" class="nt-input" style="width:120px" value="05:00">
         <label style="display:flex;gap:6px;align-items:center;font-size:0.85rem;cursor:pointer">
@@ -926,6 +921,7 @@ const translations = {
     updateScheduleTitle:'Update & Quality Schedule',
     aggregationInterval:'Aggregation interval',
     cronTimeLabel:'Daily run time',
+    intervalHoursUnit:'hours',
     cronTimeDailyOnly:'Only used for the once-daily interval',
     qualityFollowAggregation:'Refresh quality pool after aggregation',
     updateScheduleDesc:'The main aggregation runs at the selected interval; quality-pool rechecks follow the main aggregation to avoid duplicate probing and KV writes in the same window. Full grading is a low-frequency maintenance run that retires sources absent from recent aggregations. Render/Node executes the daily time exactly to the minute; Cloudflare checks hourly and runs at the first full hour after the configured time.',
@@ -1111,6 +1107,7 @@ const translations = {
     updateScheduleTitle:'更新与质量计划',
     aggregationInterval:'聚合更新频率',
     cronTimeLabel:'每日执行时刻',
+    intervalHoursUnit:'小时',
     cronTimeDailyOnly:'仅每天一次使用',
     qualityFollowAggregation:'聚合完成后重测质量池',
     updateScheduleDesc:'主聚合按选定频率执行；质量池重测跟随主聚合，避免同一时段重复探测和重复写 KV。全量分级是低频维护任务，用于回收长时间未参与聚合的源。Render/Node 的每日任务按所选时刻精确到分钟执行；Cloudflare 每小时检查一次，并在到达所选时刻后的首个整点执行。',
@@ -2207,7 +2204,7 @@ async function loadCronInterval() {
     ]);
     if (intervalRes.ok) {
       const d = await intervalRes.json();
-      $('cronSelect').value = String(d.interval || 1440);
+      $('cronSelect').value = String((d.interval || 1440) / 60);
       $('cronTimeInput').value = d.time || '05:00';
       toggleCronTimeVisibility();
     }
@@ -2226,7 +2223,7 @@ async function loadCronInterval() {
 function toggleCronTimeVisibility() {
   const timeInput = $('cronTimeInput');
   if (!timeInput) return;
-  const daily = parseInt($('cronSelect').value) === 1440;
+  const daily = Number($('cronSelect').value) === 24;
   timeInput.disabled = !daily;
   timeInput.style.opacity = daily ? '1' : '0.55';
   timeInput.title = daily ? '' : t('cronTimeDailyOnly');
@@ -2245,7 +2242,7 @@ async function saveUpdateSchedule() {
       auth.authFetch('/admin/cron-interval', {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ interval: parseInt($('cronSelect').value), time: $('cronTimeInput').value || '05:00' })
+        body: JSON.stringify({ interval: Number($('cronSelect').value) * 60, time: $('cronTimeInput').value || '05:00' })
       }),
       auth.authFetch('/admin/quality-schedule', {
         method: 'PUT',
@@ -4523,6 +4520,7 @@ async function setLiveMergeMode(mode) {
 
 // ─── 直播源下发（候选池/质量池/下发池）──────────
 let liveDistData = null;
+let liveDistBlockSaving = false;
 let liveDistPolicy = { selectionMode: 'simple', maxSources: -1, maxUrlsPerChannel: 15, bucketLimits: {}, pinnedKeys: [], categoryPinnedKeys: [], blockedKeys: [], attachToRoot: true, attachToAuth: true };
 
 function liveDistCountsText(counts) {
@@ -4715,14 +4713,18 @@ async function saveLiveDistributionPolicy() {
       pinnedKeys: Array.isArray(dist.pinnedKeys) ? dist.pinnedKeys.slice() : [],
       categoryPinnedKeys: Array.isArray(dist.categoryPinnedKeys) ? dist.categoryPinnedKeys.slice() : [],
       blockedKeys: Array.isArray(dist.blockedKeys) ? dist.blockedKeys.slice() : [],
+      attachToRoot: dist.attachToRoot !== false,
+      attachToAuth: dist.attachToAuth !== false,
     };
     const counts = liveDistData.counts || {};
     $('liveDistCounts').textContent = liveDistCountsText(counts);
     syncLiveDistChannelUrlControls();
     if (status) { status.textContent = '✓ ' + t('liveDistSaved'); setTimeout(function(){ status.textContent=''; }, 2500); }
     renderLiveDistribution();
+    return true;
   } catch(e) {
     if (status) { status.textContent = '✗ ' + t('saveFailed'); }
+    return false;
   }
 }
 
@@ -4787,7 +4789,7 @@ function renderLiveDistribution() {
     else if (isCategoryPinned) badges.push('<span style="color:var(--primary)">' + t('liveStatePinnedCategory') + '</span>');
     if (isBlocked) badges.push('<span style="color:var(--red)">' + t('liveStateBlocked') + '</span>');
     if (invalid) badges.push('<span style="color:var(--red)">' + t('liveStateInvalid') + '</span>');
-    else if (e.selected) badges.push('<span style="color:var(--green)">' + t('liveStateSelected') + '</span>');
+    else if (!isBlocked && e.selected) badges.push('<span style="color:var(--green)">' + t('liveStateSelected') + '</span>');
     else badges.push('<span style="color:var(--yellow)">' + t('liveStateExcluded') + '</span>');
     const health = e.health === 'healthy' ? t('liveHealthHealthy') : t('liveHealthUnhealthy');
     const checked = e.checkedAt ? String(e.checkedAt).replace('T',' ').slice(0,16) : '-';
@@ -4813,7 +4815,7 @@ function renderLiveDistribution() {
       + '<td style="padding:4px">' + checked + '</td>'
       + '<td style="padding:4px;text-align:right;white-space:nowrap">'
       + pinActions
-      + '<button class="btn btn-sm" onclick="liveDistToggleBlock(&quot;' + escHtml(e.key) + '&quot;)">' + (isBlocked ? t('liveActionUnblock') : t('liveActionBlock')) + '</button> '
+      + '<button class="btn btn-sm"' + (liveDistBlockSaving ? ' disabled' : '') + ' onclick="liveDistToggleBlock(&quot;' + escHtml(e.key) + '&quot;)">' + (isBlocked ? t('liveActionUnblock') : t('liveActionBlock')) + '</button> '
       + '<button class="btn btn-sm" onclick="liveDistVerify(&quot;' + escHtml(e.key) + '&quot;, this)">' + t('liveActionVerify') + '</button>'
       + '</td>'
       + '</tr>';
@@ -4858,11 +4860,23 @@ async function liveDistVerify(key, btn) {
 }
 
 async function liveDistToggleBlock(key) {
-  const blocked = (liveDistPolicy.blockedKeys || []).slice();
-  const idx = blocked.indexOf(key);
-  if (idx >= 0) blocked.splice(idx, 1); else blocked.push(key);
-  liveDistPolicy.blockedKeys = blocked;
-  await saveLiveDistributionPolicy();
+  if (liveDistBlockSaving) return;
+  liveDistBlockSaving = true;
+  const previous = (liveDistPolicy.blockedKeys || []).slice();
+  try {
+    const blocked = previous.slice();
+    const idx = blocked.indexOf(key);
+    if (idx >= 0) blocked.splice(idx, 1); else blocked.push(key);
+    liveDistPolicy.blockedKeys = blocked;
+    renderLiveDistribution();
+    if (!await saveLiveDistributionPolicy()) {
+      liveDistPolicy.blockedKeys = previous;
+      await loadLiveDistribution();
+    }
+  } finally {
+    liveDistBlockSaving = false;
+    renderLiveDistribution();
+  }
 }
 
 // ─── 合并报告 ───────────

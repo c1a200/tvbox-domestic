@@ -42,6 +42,7 @@ async function siteProbe(
     const speedMs = Date.now() - start;
 
     if (!resp.ok) {
+      await resp.body?.cancel().catch(() => undefined);
       return {
         speedMs: null,
         result: 'error',
@@ -63,6 +64,11 @@ async function siteProbe(
       ? { speedMs, result: 'ok', httpStatus: resp.status }
       : { speedMs: null, result: 'empty', httpStatus: resp.status, failureKind: 'transient' };
   } catch (e: unknown) {
+    const message = e instanceof Error ? e.message : String(e);
+    if (/too many subrequests|subrequest limit|response closed due to connection limit/i.test(message)) {
+      logger.warn('speedtest', 'Runtime request budget exhausted; preserving prior source evidence');
+      return { speedMs: null, result: 'not_probed' };
+    }
     if (e instanceof Error && e.name === 'AbortError') {
       return { speedMs: null, result: 'timeout', failureKind: 'transient' };
     }

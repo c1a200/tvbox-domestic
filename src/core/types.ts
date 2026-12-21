@@ -437,6 +437,7 @@ export interface SearchQualitySchedule {
 }
 
 export interface SearchQualityStatus {
+  probeVersion?: number;
   state: 'idle' | 'running' | 'done' | 'error';
   mode?: SearchQualityRunMode;
   startedAt?: string;

@@ -18,11 +18,22 @@ export interface UpstreamSyncResult {
   manualSources: number;
   maccmsSources: number;
   liveSources: number;
+  retainedLocalSnapshot?: boolean;
   error?: string;
 }
 
 function normalizeBaseUrl(value: string): string {
   return value.trim().replace(/\/+$/, '');
+}
+
+function parsedArrayLength(raw: string | null): number {
+  if (!raw) return 0;
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed.length : 0;
+  } catch {
+    return 0;
+  }
 }
 
 async function fetchJsonArray<T>(
@@ -57,7 +68,10 @@ async function fetchJsonArray<T>(
 /**
  * Mirror the upstream admin source lists into this independent local instance.
  * All three lists are fetched before anything is written, so a partial remote
- * failure never destroys the last good local snapshot.
+ * failure never destroys the last good local snapshot. An upstream that
+ * answers with three empty arrays is treated as an unhealthy admin snapshot
+ * when this instance still has sources, because that response would silently
+ * wipe every configured source on the next aggregation.
  */
 export async function syncUpstreamSources(
   storage: Storage,
@@ -90,6 +104,28 @@ export async function syncUpstreamSources(
       fetchJsonArray<MacCMSSourceEntry>(`${baseUrl}/admin/maccms`, options.adminToken, options.timeoutMs),
       fetchJsonArray<LiveSourceEntry>(`${baseUrl}/admin/lives`, options.adminToken, options.timeoutMs),
     ]);
+
+    if (manualSources.length === 0 && maccmsSources.length === 0 && liveSources.length === 0) {
+      const [localManualRaw, localMaccmsRaw, localLiveRaw] = await Promise.all([
+        storage.get(KV_MANUAL_SOURCES),
+        storage.get(KV_MACCMS_SOURCES),
+        storage.get(KV_LIVE_SOURCES),
+      ]);
+      const localManual = parsedArrayLength(localManualRaw);
+      const localMaccms = parsedArrayLength(localMaccmsRaw);
+      const localLive = parsedArrayLength(localLiveRaw);
+      if (localManual > 0 || localMaccms > 0 || localLive > 0) {
+        return {
+          attempted: true,
+          synced: false,
+          manualSources: localManual,
+          maccmsSources: localMaccms,
+          liveSources: localLive,
+          retainedLocalSnapshot: true,
+          error: 'upstream returned empty source lists',
+        };
+      }
+    }
 
     await storage.put(KV_MANUAL_SOURCES, JSON.stringify(manualSources));
     await storage.put(KV_MACCMS_SOURCES, JSON.stringify(maccmsSources));

@@ -66,7 +66,7 @@ export const KV_CRON_TIME = 'cron_time';
 export const DEFAULT_CRON_INTERVAL = 1440; // 默认每天一次
 export const DEFAULT_CRON_TIME = '05:00';
 // CF Worker 的 cron 在部署时固定，无法由后台动态改成任意 HH:MM；
-// 因此 CF 使用每小时唤醒并在到点后的首个整点执行，Render/Node 可精确到分钟。
+// 因此 CF 按固定频率检查并在到点后的首个检查执行，Render/Node 可精确到分钟。
 
 export function isValidCronTime(value: unknown): value is string {
   return typeof value === 'string' && /^(?:[01]\d|2[0-3]):[0-5]\d$/.test(value.trim());

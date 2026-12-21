@@ -91,6 +91,20 @@ class StaleReadKV {
     assert(storage.getDiagnostics().kvPutSkippedUnchanged === 1, 'skipped ordinary writes must be counted in diagnostics');
   }
 
+  {
+    let attempts = 0;
+    const kv = { get: async () => null, put: async () => {
+      attempts++;
+      throw new Error('10048: your account has reached the free usage limit for this operation for today');
+    } };
+    const storage = new KVStorage(kv);
+    await storage.put('first', 'value').catch(() => undefined);
+    await storage.put('second', 'value').catch(() => undefined);
+    assert(attempts === 1 && storage.getDiagnostics().kvWriteQuotaCoolingDown,
+      'daily quota errors must stop further writes instead of retrying every scheduled tick');
+    assert(await storage.get('config') === null, 'quota cooldown must not prevent reading cached config');
+  }
+
   console.log('regression: dirty marker forced-write checks passed');
 })().catch((error) => {
   console.error(error && error.stack ? error.stack : error);

@@ -1296,15 +1296,15 @@ export function createApp(deps: AppDeps): Hono {
         return true;
       });
       if (rootStrictHealthy && startupSites.length === 0) {
-        const temporaryFailureKeys = new Set((qualityPool?.entries || [])
-          .filter((entry) => entry.grade === 'transient' || entry.grade === 'timeout')
+        const manualFallbackKeys = new Set((qualityPool?.entries || [])
+          .filter((entry) => isServerVerifiedGrade(entry.grade) || entry.grade === 'transient' || entry.grade === 'timeout')
           .map((entry) => entry.key));
         // A platform-wide probe failure must not erase the root config. Keep
         // only a few ordinary fallbacks and avoid automatic quick searches.
         startupSites = byStartupQuality(sitesWithOriginalQuickSearch.filter((site) => (
           (site.type === 0 || site.type === 1)
           && site.searchable === 1
-          && temporaryFailureKeys.has(site.key)
+          && manualFallbackKeys.has(site.key)
         ))).slice(0, 3).map((site) => ({ ...site, quickSearch: 0 }));
       }
     }
@@ -1961,9 +1961,8 @@ export function createApp(deps: AppDeps): Hono {
     }
 
     const interval = body.interval;
-    const validIntervals = [60, 180, 360, 720, 1440];
-    if (!interval || !validIntervals.includes(interval)) {
-      return c.json({ error: `interval must be one of: ${validIntervals.join(', ')}` }, 400);
+    if (typeof interval !== 'number' || !Number.isInteger(interval) || interval < 60 || interval > 525600) {
+      return c.json({ error: 'interval must be an integer between 60 and 525600 minutes' }, 400);
     }
 
     const time = normalizeCronTime(body.time ?? DEFAULT_CRON_TIME);
@@ -2384,7 +2383,7 @@ export function createApp(deps: AppDeps): Hono {
     const parsers = numberOrNull(parseReport?.parseKept);
     const poolKeys = qualityPoolKeysFromPool(snapshot);
     const actualPoolEntries = snapshot?.entries.filter((entry) => poolKeys.has(entry.key)) || [];
-    const actualServerVerifiedPool = actualPoolEntries.filter((entry) => entry.grade !== 'untestable').length;
+    const actualServerVerifiedPool = actualPoolEntries.filter((entry) => isServerVerifiedGrade(entry.grade)).length;
     const actualClientFallbackPool = actualPoolEntries.filter((entry) => entry.grade === 'untestable').length;
     const actualQualityPoolCount = snapshot ? actualPoolEntries.length : null;
 
@@ -2470,11 +2469,11 @@ export function createApp(deps: AppDeps): Hono {
     const startedAt = status.startedAt ? Date.parse(status.startedAt) : Number.NaN;
     const staleRunning = status.state === 'running'
       && (!Number.isFinite(startedAt) || Date.now() - startedAt > 30 * 60 * 1000);
-    if (status.state === 'running' && !staleRunning) {
+    if (status.state === 'running' && !staleRunning && config.platform !== 'cf') {
       return c.json({ success: true, alreadyRunning: true, status });
     }
-    const resuming = staleRunning;
-    const runningStatus = await updateQualityStatus(storage, resuming
+    const resuming = staleRunning || (config.platform === 'cf' && status.state === 'running');
+    const runningStatus = config.platform === 'cf' && resuming && !staleRunning ? status : await updateQualityStatus(storage, resuming
       ? {
           state: 'running',
           mode: status.mode || mode,
@@ -3061,10 +3060,16 @@ export function createApp(deps: AppDeps): Hono {
       // Keep cache version independent of client auth prefixes; cache the root form only.
       // Cache keys include the manifest revision so a source that becomes blocked or
       // loses its prebuilt text cannot be served from an older cache entry.
-      const [manifestRaw, runtimeRevisionRaw] = await Promise.all([
+      const [manifestRaw, runtimeRevisionRaw, distribution] = await Promise.all([
         storage.get(KV_LIVE_PROXY_MANIFEST),
         storage.get(KV_LIVE_RUNTIME_TXT_VERSION),
+        loadLiveDistribution(storage),
       ]);
+      // Old client URLs and edge cache entries must obey the same explicit
+      // source blocks as root/auth configs and the aggregated live output.
+      if ((distribution.blockedKeys || []).includes(key)) {
+        return emptyLiveSourceResponse('blocked');
+      }
       const manifest = parseLiveProxyManifest(manifestRaw);
       const manifestEntry = manifest?.entries.find((item) => item.key === key);
       const canDistributeManifestEntry = Boolean(manifestEntry && isLiveProxyEntryDistributable(manifestEntry));
@@ -3074,7 +3079,8 @@ export function createApp(deps: AppDeps): Hono {
       // 测速表变化会推动统一输出重建并更新 runtime 版本；把它与清单修订号一起
       // 放入缓存键，确保成功/失败状态变化后不会继续命中旧的已筛文本。
       const runtimeRevision = runtimeRevisionRaw || 'none';
-      const cacheRevision = `filter-${LIVE_SOURCE_FILTER_VERSION}:${runtimeRevision}:${manifestRevision}`;
+      const policyRevision = distribution.updatedAt || JSON.stringify(toLiveDistributionPolicy(distribution));
+      const cacheRevision = `filter-${LIVE_SOURCE_FILTER_VERSION}:${runtimeRevision}:${manifestRevision}:${policyRevision}`;
       const cacheKey = cache
         ? new Request(`https://live-cache.internal/live/${encodeURIComponent(key)}?v=${encodeURIComponent(cacheRevision)}`)
         : null;
@@ -3116,10 +3122,7 @@ export function createApp(deps: AppDeps): Hono {
 
       // 单源预构建文本只是候选池，不能直接下发。它与 /live 使用同一套
       // 当前 probeVersion、验真优先、后备保护、失败剔除、质量排序和条数上限。
-      const [distribution, channelSpeedMap] = await Promise.all([
-        loadLiveDistribution(storage),
-        loadChannelSpeedMap(storage),
-      ]);
+      const channelSpeedMap = await loadChannelSpeedMap(storage);
       const channelLimit = toLiveDistributionPolicy(distribution).maxUrlsPerChannel;
       const verifiedGroups = applyChannelSpeedToGroups(
         parseLiveGroupsFromTxt(prebuilt),
@@ -4042,6 +4045,7 @@ export function createApp(deps: AppDeps): Hono {
       list.push(id);
     }
     await saveBlacklist(storage, blacklist);
+    if (type === 'lives') await syncLiveBlacklist([id], true);
     await markOutputDirty();
     await patchMergedConfig();
 
@@ -4081,6 +4085,7 @@ export function createApp(deps: AppDeps): Hono {
       }
     }
     await saveBlacklist(storage, blacklist);
+    if (type === 'lives') await syncLiveBlacklist(ids, true);
     await markOutputDirty();
     await patchMergedConfig();
 
@@ -4142,6 +4147,7 @@ export function createApp(deps: AppDeps): Hono {
     }
 
     await saveBlacklist(storage, blacklist);
+    if (type === 'lives') await syncLiveBlacklist(ids, false);
     await markOutputDirty();
     await patchMergedConfig();
 
@@ -4180,6 +4186,7 @@ export function createApp(deps: AppDeps): Hono {
       blacklist.regexLiveBlockOverrides = [...liveOverrideSet];
     }
     await saveBlacklist(storage, blacklist);
+    if (type === 'lives') await syncLiveBlacklist([id], false);
     await markOutputDirty();
     await patchMergedConfig();
 
@@ -4187,6 +4194,28 @@ export function createApp(deps: AppDeps): Hono {
   });
 
   // ─── 黑名单变更后实时 patch merged_config ──────────────
+  async function syncLiveBlacklist(ids: string[], blocked: boolean): Promise<void> {
+    const sources = await listAllLiveProxyEntries(storage);
+    const identifiers = new Set(ids);
+    const pointerKeys = new Set<string>();
+    for (const id of ids) {
+      try {
+        const match = new URL(id, 'https://live.internal').pathname.match(/\/(?:auth\/[^/]+\/)?lives?\/([^/]+)\/?$/);
+        if (match) pointerKeys.add(decodeURIComponent(match[1]));
+      } catch { /* Ignore malformed historical pointers. */ }
+    }
+    const matchingKeys = sources.filter((source) => identifiers.has(source.url)
+      || identifiers.has(source.key) || pointerKeys.has(source.key)).map((source) => source.key);
+    if (matchingKeys.length === 0) return;
+    const current = await loadLiveDistribution(storage);
+    const keys = new Set(current.blockedKeys || []);
+    for (const key of matchingKeys) {
+      if (blocked) keys.add(key); else keys.delete(key);
+    }
+    await saveLiveDistribution(storage, { blockedKeys: [...keys] });
+    await rebuildLiveOutputSafe('live-blacklist-change');
+  }
+
   async function patchMergedConfig(): Promise<void> {
     const fullRaw = await storage.get(KV_MERGED_CONFIG_FULL);
     if (!fullRaw) return;

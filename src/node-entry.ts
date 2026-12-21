@@ -220,7 +220,9 @@ function createStorage(): Storage {
         `[storage] Cloudflare KV sync enabled: namespace ${process.env.CF_KV_NAMESPACE_ID} ` +
         `(Render namespace must differ from Worker namespace)`
       );
-      return new HybridStorage(localStorage, remote);
+      return new HybridStorage(localStorage, remote, {
+        derivedSyncIntervalHours: Number(process.env.CF_KV_DERIVED_SYNC_INTERVAL_HOURS || 24),
+      });
     } catch (err: any) {
       console.error('[storage] Failed to initialize Cloudflare KV sync backend:', err.message);
     }
@@ -311,7 +313,7 @@ function intervalToCron(minutes: number, time = DEFAULT_CRON_TIME): string {
     case 360:  return '0 */6 * * *';
     case 720:  return '0 */12 * * *';
     case 1440: return daily;
-    default:   return daily;
+    default:   return '* * * * *';
   }
 }
 
@@ -426,7 +428,13 @@ async function main() {
           adminToken: upstreamAdminToken,
           timeoutMs: upstreamSyncTimeoutMs,
         });
-        if (syncResult.synced) {
+        if (syncResult.retainedLocalSnapshot) {
+          console.warn(
+            `[upstream-sync] Upstream returned empty source lists; retaining local snapshot ` +
+            `manual=${syncResult.manualSources}, maccms=${syncResult.maccmsSources}, ` +
+            `live=${syncResult.liveSources}`,
+          );
+        } else if (syncResult.synced) {
           console.log(
             `[upstream-sync] Synced manual=${syncResult.manualSources}, ` +
             `maccms=${syncResult.maccmsSources}, live=${syncResult.liveSources}`,
@@ -843,7 +851,12 @@ async function main() {
       currentTask.stop();
     }
     currentSchedule = cronExpr;
-    currentTask = cron.schedule(cronExpr, () => {
+    currentTask = cron.schedule(cronExpr, async () => {
+      if (cronExpr === '* * * * *') {
+        const last = await storage.get(KV_LAST_UPDATE);
+        const elapsed = Date.now() - Date.parse(last || '');
+        if (Number.isFinite(elapsed) && elapsed >= 0 && elapsed < intervalMin * 60_000) return;
+      }
       console.log(`[cron] Triggered at ${new Date().toISOString()}`);
       runWithGuard();
     }, { timezone: config.qualityTimezone || 'Asia/Shanghai' });

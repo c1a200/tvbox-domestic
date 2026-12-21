@@ -15,6 +15,9 @@ const QUOTA_COOLDOWN_MS = 6 * 60 * 60 * 1000;
 const OUTBOX_INDEX_KEY = '__hybrid_outbox_index';
 const OUTBOX_VALUE_PREFIX = '__hybrid_outbox_value:';
 const MAX_OUTBOX_KEYS = 64;
+const DERIVED_SYNC_STATE_KEY = '__hybrid_derived_sync_state';
+const DERIVED_SYNC_INTERVAL_MS = 24 * 60 * 60 * 1000;
+const DERIVED_SYNC_DAILY_LIMIT = 120;
 
 function outboxValueKey(key: string): string {
   return OUTBOX_VALUE_PREFIX + key;
@@ -28,6 +31,7 @@ export const CRITICAL_STORAGE_KEYS = new Set<string>([
   'source_url_blacklist',
   'maccms_sources',
   'live_sources',
+  'live_distribution',
   'name_transform',
   'client_auth_distribution',
   'site_upstream_map',
@@ -102,6 +106,7 @@ export const LOCAL_ONLY_STORAGE_KEYS = new Set<string>([
   'live_runtime_empty_at',
   'search_quality_status',
   OUTBOX_INDEX_KEY,
+  DERIVED_SYNC_STATE_KEY,
 ]);
 
 export const LOCAL_ONLY_STORAGE_PREFIXES = [
@@ -171,10 +176,15 @@ export class HybridStorage implements Storage {
   private deferredCriticalWrites = 0;
   private lastDeferredCriticalKey: string | undefined;
   private lastDeferredCriticalAt: string | undefined;
+  private derivedSyncState = { day: '', writes: 0, lastByKey: {} as Record<string, number> };
+  private derivedSyncIntervalMs: number;
 
-  constructor(local: Storage, remote: Storage) {
+  constructor(local: Storage, remote: Storage, options: { derivedSyncIntervalHours?: number } = {}) {
     this.local = local;
     this.remote = remote;
+    const hours = options.derivedSyncIntervalHours;
+    this.derivedSyncIntervalMs = typeof hours === 'number' && Number.isInteger(hours) && hours >= 1 && hours <= 8760
+      ? hours * 60 * 60 * 1000 : DERIVED_SYNC_INTERVAL_MS;
   }
 
   private isRemoteCoolingDown(): boolean {
@@ -282,8 +292,27 @@ export class HybridStorage implements Storage {
     this.flushing = true;
     try {
       while (!this.isRemoteCoolingDown() && this.pendingWrites.size > 0) {
-        const [key, value] = this.pendingWrites.entries().next().value as [string, string];
+        const now = Date.now();
+        const day = new Date(now).toISOString().slice(0, 10);
+        if (this.derivedSyncState.day !== day) {
+          this.derivedSyncState.day = day;
+          this.derivedSyncState.writes = 0;
+        }
+        const eligible = [...this.pendingWrites.entries()].find(([key]) => isCriticalStorageKey(key)
+          || (this.derivedSyncState.writes < DERIVED_SYNC_DAILY_LIMIT
+            && now - (this.derivedSyncState.lastByKey[key] || 0) >= this.derivedSyncIntervalMs));
+        if (!eligible) {
+          this.scheduleDerivedRetry();
+          break;
+        }
+        const [key, value] = eligible;
         try {
+          if (!isCriticalStorageKey(key)) {
+            // Reserve before the remote call so restarts cannot reset the budget.
+            this.derivedSyncState.writes++;
+            this.derivedSyncState.lastByKey[key] = now;
+            await this.local.put(DERIVED_SYNC_STATE_KEY, JSON.stringify(this.derivedSyncState));
+          }
           await this.enqueueRemoteWrite(key, value);
           // 如果同步期间又写了新值，保留新值，下一轮继续同步。
           if (this.pendingWrites.get(key) === value) {
@@ -307,6 +336,16 @@ export class HybridStorage implements Storage {
 
   private async loadPersistedOutbox(): Promise<void> {
     try {
+      const syncState = await this.local.get(DERIVED_SYNC_STATE_KEY);
+      if (syncState) {
+        try {
+          const parsed = JSON.parse(syncState);
+          if (typeof parsed.day === 'string' && Number.isInteger(parsed.writes)
+            && parsed.writes >= 0 && parsed.lastByKey && typeof parsed.lastByKey === 'object') {
+            this.derivedSyncState = parsed;
+          }
+        } catch { /* Ignore malformed local accounting. */ }
+      }
       const raw = await this.local.get(OUTBOX_INDEX_KEY);
       if (raw) {
         const parsed = JSON.parse(raw);
@@ -371,6 +410,15 @@ export class HybridStorage implements Storage {
     this.deferredCriticalWrites++;
     this.lastDeferredCriticalKey = key;
     this.lastDeferredCriticalAt = new Date().toISOString();
+  }
+
+  private scheduleDerivedRetry(): void {
+    if (this.retryTimer) return;
+    this.retryTimer = setTimeout(() => {
+      this.retryTimer = undefined;
+      void this.flushRemoteWrites();
+    }, this.derivedSyncIntervalMs);
+    if (typeof this.retryTimer.unref === 'function') this.retryTimer.unref();
   }
 
   async get(key: string): Promise<string | null> {
@@ -490,6 +538,10 @@ export class HybridStorage implements Storage {
       lastDeferredCriticalKey: this.lastDeferredCriticalKey,
       lastDeferredCriticalAt: this.lastDeferredCriticalAt,
       outboxPersisted: true,
+      derivedSyncDailyLimit: DERIVED_SYNC_DAILY_LIMIT,
+      derivedSyncWrites: this.derivedSyncState.writes,
+      derivedSyncDay: this.derivedSyncState.day,
+      derivedSyncIntervalMs: this.derivedSyncIntervalMs,
     };
   }
 }

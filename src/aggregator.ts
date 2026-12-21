@@ -354,7 +354,9 @@ async function _runAggregation(storage: Storage, config: AppConfig, startTime: n
   // 的源会直接消失，既无法进入 unusable 统计，也无法参与后续重排。
   const preProbeSites: TVBoxSite[] = merged.sites ? [...merged.sites] : [];
 
-  if (!speedTestEnabled) {
+  if (config.platform === 'cf') {
+    logger.info('aggregation', 'Step 6: CF site probes deferred to independent quality chunks');
+  } else if (!speedTestEnabled) {
     logger.info('aggregation', 'Step 6: Speed test disabled, skipping');
   } else if (merged.sites && merged.sites.length > 0) {
     logger.infoFields('aggregation', 'Step 6: site probe', { depth: probeDeep ? 'deep' : 'shallow' });
@@ -416,6 +418,7 @@ async function _runAggregation(storage: Storage, config: AppConfig, startTime: n
       const healthMap = await loadSiteHealthMap(storage);
       const snapshot = await runQualityGrading(storage, merged.sites, {
         probeMap: siteProbeMap,
+        probeJars: config.platform !== 'cf',
         healthMap,
         globalSpider: merged.spider,
         markRun: false,

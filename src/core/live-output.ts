@@ -43,7 +43,7 @@ import { loadPublishedSpeedMap } from './live-speed-store';
  * 分类、目录分页、频道名归一、验真/后备选择策略等会改变最终 TXT 的
  * 逻辑发生变化时必须递增，否则持久化指纹不变，线上会继续命中旧 runtime TXT。
  */
-const LIVE_OUTPUT_FORMAT_VERSION = 20;
+const LIVE_OUTPUT_FORMAT_VERSION = 21;
 
 export interface RebuildLiveOutputOptions {
   reason?: string;
@@ -205,6 +205,7 @@ function filterAndOrderGroupsBySource(
   groups: readonly TVBoxLiveGroup[],
   rankByBareUrl: ReadonlyMap<string, number>,
   selectedLabels: ReadonlySet<string>,
+  blockedLabels: ReadonlySet<string>,
 ): TVBoxLiveGroup[] {
   const output: TVBoxLiveGroup[] = [];
   for (const group of groups) {
@@ -215,6 +216,7 @@ function filterAndOrderGroupsBySource(
         .filter((rawUrl) => {
           const bare = bareLiveSourceUrl(rawUrl);
           const label = normalizeSourceLabelKey(liveUrlSourceLabel(rawUrl));
+          if (label && blockedLabels.has(label)) return false;
           const matched = (bare && rankByBareUrl.has(bare)) || (label !== '' && selectedLabels.has(label));
           if (!matched || !bare || seen.has(bare)) return false;
           seen.add(bare);
@@ -264,7 +266,8 @@ export async function selectLiveGroupsForPolicy(
   policy: LiveDistributionPolicy,
 ): Promise<SelectedLiveGroups> {
   const normalizedPolicy = normalizeLiveDistributionPolicy(policy);
-  const candidates = (await listAllLiveProxyEntries(storage)).filter(isLiveProxyEntryDistributable);
+  const allEntries = await listAllLiveProxyEntries(storage);
+  const candidates = allEntries.filter(isLiveProxyEntryDistributable);
   const selected = selectLiveDistribution(candidates, normalizedPolicy);
   const labels = selected
     .map((entry) => liveProxyEntryLabel(entry, candidateGroups))
@@ -272,6 +275,10 @@ export async function selectLiveGroupsForPolicy(
   const selectedLabels = new Set(
     labels.map((label) => normalizeSourceLabelKey(label)).filter(Boolean),
   );
+  const blockedKeys = new Set(normalizedPolicy.blockedKeys || []);
+  const blockedLabels = new Set(allEntries.filter((entry) => blockedKeys.has(entry.key))
+    .map((entry) => normalizeSourceLabelKey(liveProxyEntryLabel(entry, candidateGroups)))
+    .filter((label) => label && !selectedLabels.has(label)));
   const sourceTexts = await Promise.all(
     selected.map(async (entry) => ({
       key: entry.key,
@@ -309,7 +316,7 @@ export async function selectLiveGroupsForPolicy(
       candidateGroups,
       selectedSourceGroups,
     ]);
-    const filtered = filterAndOrderGroupsBySource(mappingGroups, rankByBareUrl, selectedLabels);
+    const filtered = filterAndOrderGroupsBySource(mappingGroups, rankByBareUrl, selectedLabels, blockedLabels);
     if (filtered.length > 0) return { groups: filtered, selected, labels, sourceTexts };
   }
 
@@ -317,7 +324,7 @@ export async function selectLiveGroupsForPolicy(
   // 这条路径同样只包含 selected 中的源，不会把未选中的候选源带出去。
   if (selectedSourceGroups.length > 0) {
     return {
-      groups: filterAndOrderGroupsBySource(selectedSourceGroups, rankByBareUrl, selectedLabels),
+      groups: filterAndOrderGroupsBySource(selectedSourceGroups, rankByBareUrl, selectedLabels, blockedLabels),
       selected,
       labels,
       sourceTexts,

@@ -2,6 +2,11 @@
 
 import type { Storage } from './interface';
 
+const quotaCooldown = new WeakMap<object, number>();
+export function kvWriteQuotaCoolingDown(kv: KVNamespace): boolean {
+  return Date.now() < (quotaCooldown.get(kv) || 0);
+}
+
 export class KVStorage implements Storage {
   private writeStats = { put: 0, skipped: 0 };
 
@@ -12,7 +17,16 @@ export class KVStorage implements Storage {
   }
 
   async putForced(key: string, value: string): Promise<void> {
-    await this.kv.put(key, value);
+    if (kvWriteQuotaCoolingDown(this.kv)) throw new Error('KV daily write quota cooling down');
+    try {
+      await this.kv.put(key, value);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      if (/10048|free usage limit|daily.*limit|quota.*exceed/i.test(message)) {
+        quotaCooldown.set(this.kv, Date.now() + 6 * 60 * 60 * 1000);
+      }
+      throw error;
+    }
     this.writeStats.put++;
   }
 
@@ -25,8 +39,7 @@ export class KVStorage implements Storage {
       this.writeStats.skipped++;
       return;
     }
-    await this.kv.put(key, value);
-    this.writeStats.put++;
+    await this.putForced(key, value);
   }
 
   getDiagnostics(): Record<string, unknown> {
@@ -35,6 +48,7 @@ export class KVStorage implements Storage {
       remoteConfigured: true,
       kvPut: this.writeStats.put,
       kvPutSkippedUnchanged: this.writeStats.skipped,
+      kvWriteQuotaCoolingDown: kvWriteQuotaCoolingDown(this.kv),
     };
   }
 }

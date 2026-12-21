@@ -1,7 +1,7 @@
 // Cloudflare Worker 入口
 
 import { createApp } from './routes';
-import { KVStorage } from './storage/kv';
+import { KVStorage, kvWriteQuotaCoolingDown } from './storage/kv';
 import { MemoryCachedStorage, type StorageCache } from './storage/cached';
 import type { Storage } from './storage/interface';
 import { runAggregation } from './aggregator';
@@ -36,6 +36,7 @@ interface CfEnv {
   SPEED_TEST_CONCURRENCY?: string;
   SPEED_TEST_BUDGET_MS?: string;
   QUALITY_TIMEZONE?: string;
+  LIVE_MAINTENANCE_INTERVAL_HOURS?: string;
 }
 
 let liveRebuildInFlight: Promise<void> | null = null;
@@ -81,7 +82,9 @@ function buildConfig(env: CfEnv): AppConfig {
   };
 }
 
-const QUALITY_CHUNK_SIZE = 40;
+const QUALITY_CHUNK_SIZE = 8;
+const QUALITY_PROBE_VERSION = 3;
+let qualityChunkInFlight: Promise<void> | null = null;
 
 function zonedDateTimeParts(date: Date, timezone: string): { year: number; month: number; day: number; hour: number; minute: number } {
   const formatter = new Intl.DateTimeFormat('en-CA', {
@@ -387,7 +390,16 @@ async function runAggregationTracked(
 }
 
 /** CF 单次执行一个分片；到期时自动开始新的一轮，running 时继续游标。 */
-async function runQualityChunkWithStatus(storage: Storage, requestedMode?: SearchQualityRunMode, timezone = 'Asia/Shanghai'): Promise<void> {
+function runQualityChunkWithStatus(storage: Storage, requestedMode?: SearchQualityRunMode, timezone = 'Asia/Shanghai'): Promise<void> {
+  if (!qualityChunkInFlight) {
+    qualityChunkInFlight = advanceQualityChunk(storage, requestedMode, timezone).finally(() => {
+      qualityChunkInFlight = null;
+    });
+  }
+  return qualityChunkInFlight;
+}
+
+async function advanceQualityChunk(storage: Storage, requestedMode?: SearchQualityRunMode, timezone = 'Asia/Shanghai'): Promise<void> {
   let status = await loadQualityStatus(storage);
   const dueMode = await resolveQualityRunMode(storage, new Date(), timezone);
   const storedSites = await loadQualityCandidates(storage);
@@ -403,13 +415,16 @@ async function runQualityChunkWithStatus(storage: Storage, requestedMode?: Searc
   if (!resuming && !requestedMode && !dueMode) return;
   const mode: SearchQualityRunMode = requestedMode
     || (resuming && status.mode ? status.mode : (dueMode || 'candidate'));
-  const cursor = resuming ? (status.cursor || 0) : 0;
-  if (!resuming) {
+  const compatibleCursor = resuming && status.batchSize === QUALITY_CHUNK_SIZE
+    && status.probeVersion === QUALITY_PROBE_VERSION;
+  const cursor = compatibleCursor ? (status.cursor || 0) : 0;
+  if (!compatibleCursor) {
     // 新的一轮：重置游标和进度后再取回状态，避免沿用上一轮的 processed
     // 把“刚开始”误报成“已接近完成”。
-    status = await beginQualityRun(storage, sites.length, QUALITY_CHUNK_SIZE, mode);
+    status = await beginQualityRun(storage, sites.length, QUALITY_CHUNK_SIZE, mode, QUALITY_PROBE_VERSION);
   }
-  await updateQualityStatus(storage, { state: 'running', mode, cursor, batchSize: QUALITY_CHUNK_SIZE });
+  await updateQualityStatus(storage, { state: 'running', mode, cursor, batchSize: QUALITY_CHUNK_SIZE,
+    probeVersion: QUALITY_PROBE_VERSION });
   let globalSpider: string | undefined;
   const mergedConfigRaw = await storage.get(KV_MERGED_CONFIG);
   if (mergedConfigRaw) {
@@ -418,8 +433,9 @@ async function runQualityChunkWithStatus(storage: Storage, requestedMode?: Searc
       if (typeof mergedConfig.spider === 'string') globalSpider = mergedConfig.spider;
     } catch { /* keep undefined */ }
   }
-  const result = await runQualityGradingChunk(storage, sites, cursor, QUALITY_CHUNK_SIZE, mode, timezone, globalSpider);
-  const targetTotal = result.targetTotal || sites.length;
+  const result = await runQualityGradingChunk(storage, sites, cursor, QUALITY_CHUNK_SIZE, mode, timezone, globalSpider,
+    { prioritizeProbeable: true, groupProbeResources: true });
+  const targetTotal = result.targetTotal;
   const processed = result.done ? targetTotal : Math.max(status.processed || 0, result.cursor);
   if (result.done) {
     await finishQualityRun(storage, processed, targetTotal, false, result.mode, timezone);
@@ -485,6 +501,7 @@ export default {
   },
 
   async scheduled(event: ScheduledEvent, env: CfEnv, ctx: ExecutionContext): Promise<void> {
+    if (kvWriteQuotaCoolingDown(env.TVBOX_KV)) return;
     const storage = createCachedStorage(env);
     const config = buildConfig(env);
 
@@ -495,13 +512,12 @@ export default {
       storage.get(KV_LAST_UPDATE),
     ]);
     const intervalMinutes = intervalRaw ? parseInt(intervalRaw) : DEFAULT_CRON_INTERVAL;
-    // cron_time 为空时保持默认每日时刻；CF 的 cron 仍为每小时检查。
+    // cron_time 为空时保持默认每日时刻。
     const cronTime = normalizeCronTime(cronTimeRaw || DEFAULT_CRON_TIME);
     let aggregationDue = true;
     const now = new Date();
     if (intervalMinutes === 1440) {
-      // CF 的 cron 表达式在部署时固定为每小时一次；这里按本地时刻判断，
-      // 到点后的首个整点执行。Render 则使用精确 HH:MM。
+      // 在到点后的首个定时检查执行，部署频率不改变用户的聚合周期。
       const timezone = config.qualityTimezone || 'Asia/Shanghai';
       const nowParts = zonedDateTimeParts(now, timezone);
       const scheduledMinute = cronTimeMinutes(cronTime);
@@ -543,7 +559,29 @@ export default {
     // not-due 分支也会读取并清理过期 running 状态。
     await readAggregationStatus(storage).catch(() => undefined);
 
-    // 聚合未到期时，优先级：直播正文准备 > 搜索质量分级 > 少量直播测速。
+    const qualityStatus = await loadQualityStatus(storage);
+    const qualityDueMode = await resolveQualityRunMode(storage, new Date(), config.qualityTimezone);
+    const qualityActive = qualityDueMode !== null || qualityStatus.state === 'running';
+    if (qualityActive) {
+      // Give grading its own invocation budget instead of competing with live
+      // preparation, and keep advancing even while live inputs remain pending.
+      ctx.waitUntil(runQualityChunkWithStatus(storage, undefined, config.qualityTimezone).catch(async (err: unknown) => {
+        const message = err instanceof Error ? err.message : String(err);
+        await updateQualityStatus(storage, { state: 'error', error: message, finishedAt: new Date().toISOString() });
+      }));
+      return;
+    }
+
+    // Frequent ticks only advance active work. Idle maintenance keeps its old
+    // hourly frequency so live probes do not multiply KV writes.
+    const scheduledAt = new Date(event.scheduledTime || now.getTime());
+    const configuredHours = Number(env.LIVE_MAINTENANCE_INTERVAL_HOURS || 24);
+    const maintenanceHours = Number.isInteger(configuredHours) && configuredHours >= 1
+      && configuredHours <= 8760 ? configuredHours : 24;
+    const scheduledMinute = Math.floor(scheduledAt.getTime() / 60_000);
+    if (scheduledMinute % (maintenanceHours * 60) >= 2) return;
+
+    // 没有待执行质量分片时，推进直播正文准备与少量直播测速。
     // 未完成正文预构建的直播入口绝不下发，因此必须先补齐直播分片。
     // 同时核对输入签名：新聚合可能已持久化新输入，但旧 prepare state 仍是
     // complete=true；若不识别签名变化，新直播源会被永久跳过。
@@ -553,10 +591,6 @@ export default {
       && livePrepareInputs.sources.length > 0
       && !(livePrepareState?.complete === true
         && livePrepareStateMatchesInputs(livePrepareState, livePrepareInputs));
-    const qualityStatus = await loadQualityStatus(storage);
-    const qualityDueMode = await resolveQualityRunMode(storage, new Date(), config.qualityTimezone);
-    const qualityDue = qualityDueMode !== null;
-    const qualityActive = qualityDue || qualityStatus.state === 'running';
 
     ctx.waitUntil(
       (async () => {
@@ -589,10 +623,6 @@ export default {
             budgetMs: 12000,
           });
           return;
-        }
-        if (qualityActive) {
-          console.log("[scheduled] Running search quality chunk (due=" + qualityDue + ", state=" + qualityStatus.state + ")");
-          await runQualityChunkWithStatus(storage, undefined, config.qualityTimezone);
         }
         // 免费 Worker：前沿优先，一次最多 56 条；失败线路仅在重试到期后参与。
         await probeLiveUrlsBounded(storage, {
