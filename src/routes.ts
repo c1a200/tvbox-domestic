@@ -38,6 +38,8 @@ import {
   getQualityPoolHealth,
   isServerVerifiedGrade,
 } from './core/quality';
+import type { ChunkTrace } from './core/quality';
+import { KV_QUALITY_DEBUG_TRACE } from './core/config';
 import { loadClientDistribution, saveClientDistribution, findClientAuthCode, normalizeClientDistributionConfig, createClientAuthCode } from './core/client-auth-store';
 import { mergeSourcePins, reconcileSourcePins, type SourcePinScopes } from './core/source-pins';
 import { applyChannelSpeedToGroups, formatLiveGroupsAsTxt, filterLivesBySourceDetailed, parseLiveGroupsFromTxt } from './core/live-merger';
@@ -84,7 +86,8 @@ export interface AppDeps {
     rebuildOnly?: boolean;
   }) => Promise<unknown>; // 仅 Cloudflare 入口启用直播正文分片准备
   triggerLiveRebuild?: (reason?: string) => Promise<unknown>; // 仅 Cloudflare 入口启用后台重建
-  triggerQuality?: (mode: SearchQualityRunMode) => Promise<void>;   // Node/Docker 入口启用质量分级
+  // trace 由 /admin/quality/run-now 注入，用于定位分片卡在哪个阶段。
+  triggerQuality?: (mode: SearchQualityRunMode, trace?: ChunkTrace) => Promise<void>;   // Node/Docker 入口启用质量分级
   onCronIntervalChange?: (intervalMinutes: number, time?: string) => void;
   enableChannelProbe?: boolean; // 仅 Node/Docker 入口启用
   triggerChannelProbe?: (
@@ -147,6 +150,40 @@ function jarFailureResponse(c: any, retryAfterSeconds: number): Response {
       'Retry-After': String(retryAfterSeconds),
     },
   );
+}
+
+// ─── MacCMS 代理搜索处理 ────────────────────────────────
+// 站点按 type=1(JSON) 下发并统一走 /api/<key> 代理，但上游形态并不统一：
+// - 部分源只提供 XML 出口（如量子），JSON 解析会失败，需要改请求 JSON 出口；
+// - 部分源根本不支持 wd 搜索，直接回“暂不支持搜索”纯文本；
+// - 支持搜索的源多为逐字 LIKE 模糊匹配，会带出大量与关键词无关的条目。
+// 这里在代理层统一收口：改 JSON 出口、按关键词过滤、搜索不支持时返回空结果。
+const MACCMS_XML_AT = /at\/xml(?=[/?]|$)/i;
+
+function normalizeMacCMSUpstream(api: string): string {
+  return MACCMS_XML_AT.test(api) ? api.replace(MACCMS_XML_AT, 'at/json') : api;
+}
+
+/** 只保留标题命中关键词的条目；去空格并忽略大小写，避免格式差异漏掉。 */
+function filterMacCMSSearchResults(
+  data: Record<string, unknown>,
+  keyword: string,
+): Record<string, unknown> {
+  const needle = keyword.replace(/\s+/g, '').toLowerCase();
+  const list = Array.isArray(data.list) ? data.list as Array<Record<string, unknown>> : null;
+  if (!list || !needle) return data;
+  const filtered = list.filter((item) => {
+    const name = typeof item?.vod_name === 'string' ? item.vod_name : '';
+    return name.replace(/\s+/g, '').toLowerCase().includes(needle);
+  });
+  const limit = Number(data.limit) > 0 ? Number(data.limit) : 20;
+  const total = filtered.length;
+  return {
+    ...data,
+    list: filtered,
+    total,
+    pagecount: total > 0 ? Math.ceil(total / limit) : 0,
+  };
 }
 
 function finalizeDeliveredConfig(parsed: TVBoxConfig): TVBoxConfig {
@@ -1884,8 +1921,19 @@ export function createApp(deps: AppDeps): Hono {
     if (!verifyAdmin(c.req.raw, config)) {
       return c.json({ error: 'Unauthorized' }, 401);
     }
-    const diagnostics = await rawStorage.getDiagnostics?.();
-    return c.json(diagnostics || { mode: 'direct', remoteConfigured: false });
+    const diagnostics = await rawStorage.getDiagnostics?.({ includeWriteStats: c.req.query('writeStats') === '1' });
+    // 诊断是异步的：这里同步一次账号级落盘计数，避免冷启动的 isolate 先把
+    // kvWriteUsedToday 显示成 0，误导配额判断。
+    const usage = await rawStorage.getAccountWriteUsage?.();
+    if (usage && diagnostics) {
+      diagnostics.kvWriteUsedToday = usage.used;
+      diagnostics.kvWriteDailyBudget = usage.budget;
+      diagnostics.kvWriteHardLimit = usage.hardLimit;
+      diagnostics.kvWriteBudgetRemaining = usage.remaining;
+    }
+    // 当前实例的计数在重启后会归零，附带持久化的账号级累计值才能看清真实用量。
+    const storedWriteStats = rawStorage.getStoredWriteStats ? await rawStorage.getStoredWriteStats() : null;
+    return c.json({ ...(diagnostics || { mode: 'direct', remoteConfigured: false }), storedWriteStats });
   });
 
   // ─── Admin API（需鉴权）────────────────────────────────
@@ -2505,6 +2553,47 @@ export function createApp(deps: AppDeps): Hono {
       status: runningStatus,
     });
   });
+
+  // 同步执行一个分片并回传阶段耗时。后台任务被平台掐断时看不到任何线索，
+  // 这个入口把异常或耗时直接放进响应里，便于定位卡点。
+  app.post('/admin/quality/run-now', async (c) => {
+    if (!verifyAdmin(c.req.raw, config)) return c.json({ error: 'Unauthorized' }, 401);
+    if (!deps.triggerQuality) {
+      return c.json({ error: 'Quality grading is not available in this runtime' }, 501);
+    }
+    const mode: SearchQualityRunMode = c.req.query('mode') === 'candidate' ? 'candidate' : 'full';
+    const trace: string[] = [];
+    // 平台掐断时进程直接消失，来不及返回响应；按阶段落盘可以事后定位卡点。
+    // 但一次分片有十几个阶段，逐条落盘就是十几次写入，这里按 5 条一批落盘，
+    // 结束时再补一份最终记录，写入量降到原来的 1/5。
+    let persistedLabels = 0;
+    const persistTrace = () => {
+      persistedLabels = trace.length;
+      void storage.put(KV_QUALITY_DEBUG_TRACE, JSON.stringify(trace)).catch(() => undefined);
+    };
+    const sink: ChunkTrace = {
+      push(label: string) {
+        trace.push(label);
+        if (trace.length - persistedLabels >= 5) persistTrace();
+      },
+    };
+    const startedAt = Date.now();
+    try {
+      await deps.triggerQuality(mode, sink);
+      if (trace.length !== persistedLabels) persistTrace();
+      return c.json({ success: true, elapsedMs: Date.now() - startedAt, trace });
+    } catch (error: unknown) {
+      const message = error instanceof Error ? error.message : String(error);
+      if (trace.length !== persistedLabels) persistTrace();
+      return c.json({ success: false, elapsedMs: Date.now() - startedAt, trace, error: message }, 500);
+    }
+  });
+
+  app.get('/admin/quality/debug-trace', async (c) => {
+    if (!verifyAdmin(c.req.raw, config)) return c.json({ error: 'Unauthorized' }, 401);
+    const raw = await storage.get(KV_QUALITY_DEBUG_TRACE);
+    return c.json({ trace: raw ? JSON.parse(raw) : null });
+  });
   // 报告精简版（dashboard 无需鉴权）
   app.get('/search-quota/summary', async (c) => {
     const raw = await storage.get(KV_SEARCH_QUOTA_REPORT);
@@ -2640,7 +2729,10 @@ export function createApp(deps: AppDeps): Hono {
         return c.json({ error: 'Unknown MacCMS source' }, 404);
       }
 
-      const targetUrl = new URL(source.api);
+      // 搜索请求：客户端以 wd 传关键词，需要按关键词过滤，避免逐字模糊匹配的噪声。
+      const keyword = (c.req.query('wd') || '').trim();
+      const isSearch = keyword.length > 0;
+      const targetUrl = new URL(normalizeMacCMSUpstream(source.api));
       const reqUrl = new URL(c.req.url);
       reqUrl.searchParams.forEach((v, k) => targetUrl.searchParams.set(k, v));
 
@@ -2683,7 +2775,30 @@ export function createApp(deps: AppDeps): Hono {
             console.log(`[maccms-proxy] ${key} via ${label} fail: ${lastError}`);
             continue;
           }
-          const data = await resp.json();
+          const text = await resp.text();
+          let data: Record<string, unknown> | null = null;
+          try {
+            const parsed = JSON.parse(text) as unknown;
+            data = parsed && typeof parsed === 'object' ? parsed as Record<string, unknown> : null;
+          } catch {
+            data = null;
+          }
+          if (!data) {
+            // 上游回非 JSON（多为“暂不支持搜索”这类纯文本）：搜索请求直接返回空
+            // 结果，避免客户端把它当成目录列表、搜出与关键词无关的内容。
+            if (isSearch) {
+              console.log(`[maccms-proxy] ${key} search unsupported via ${label}; returning empty`);
+              return c.json(
+                { code: 1, msg: '', page: 1, pagecount: 0, limit: 20, total: 0, list: [] },
+                200,
+                { 'Access-Control-Allow-Origin': '*', 'Cache-Control': 'public, max-age=300' },
+              );
+            }
+            lastError = `upstream non-json via ${label}`;
+            console.log(`[maccms-proxy] ${key} via ${label} fail: ${lastError}`);
+            continue;
+          }
+          if (isSearch) data = filterMacCMSSearchResults(data, keyword);
           console.log(`[maccms-proxy] ${key} via ${label} ok`);
           return c.json(data, 200, {
             'Access-Control-Allow-Origin': '*',

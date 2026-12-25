@@ -28,7 +28,13 @@ buildSync({
 });
 
 const { setDirtyMarker, clearDirtyMarker } = require(dirtyOutfile);
-const { KVStorage } = require(kvOutfile);
+const {
+  KVStorage,
+  isKVWriteQuotaError,
+  isKVWriteQuotaCoolingDown,
+  registerDefaultKVWriteQuotaControl,
+  registerKVWriteQuotaControl,
+} = require(kvOutfile);
 
 function assert(condition, message) {
   if (!condition) throw new Error(message);
@@ -103,6 +109,98 @@ class StaleReadKV {
     assert(attempts === 1 && storage.getDiagnostics().kvWriteQuotaCoolingDown,
       'daily quota errors must stop further writes instead of retrying every scheduled tick');
     assert(await storage.get('config') === null, 'quota cooldown must not prevent reading cached config');
+  }
+
+  {
+    assert(isKVWriteQuotaError({ status: 429, message: 'Too many requests' }),
+      'structured 429 responses must be recognized as KV write quota errors');
+    assert(isKVWriteQuotaError({ code: 10048, message: 'operation rejected' }),
+      'structured code 10048 must be recognized as a KV write quota error');
+    assert(isKVWriteQuotaError(new Error('Your account has reached the free usage limit for this operation')),
+      'free usage limit messages must be recognized as KV write quota errors');
+    assert(!isKVWriteQuotaError(new Error('remote temporarily unavailable')),
+      'ordinary remote failures must not be misclassified as quota exhaustion');
+  }
+
+  {
+    const originalCaches = globalThis.caches;
+    const cacheStore = new Map();
+    globalThis.caches = {
+      default: {
+        async match(request) {
+          const key = typeof request === 'string' ? request : request.url;
+          return cacheStore.has(key) ? new Response(cacheStore.get(key)) : undefined;
+        },
+        async put(request, response) {
+          const key = typeof request === 'string' ? request : request.url;
+          cacheStore.set(key, await response.text());
+        },
+        async delete(request) {
+          const key = typeof request === 'string' ? request : request.url;
+          return cacheStore.delete(key);
+        },
+      },
+    };
+    try {
+      let firstAttempts = 0;
+      const firstKv = {
+        get: async () => null,
+        put: async () => {
+          firstAttempts++;
+          throw Object.assign(new Error('write rejected'), { status: 429 });
+        },
+      };
+      const firstStorage = new KVStorage(firstKv);
+      await firstStorage.put('quota-key', 'value').catch(() => undefined);
+      assert(firstAttempts === 1, 'the first quota failure must attempt exactly one put');
+
+      let secondAttempts = 0;
+      const secondKv = {
+        get: async () => null,
+        put: async () => { secondAttempts++; },
+      };
+      const secondStorage = new KVStorage(secondKv);
+      assert(await isKVWriteQuotaCoolingDown(firstKv),
+        'a quota failure must populate the shared Cache API cooldown');
+      assert(await isKVWriteQuotaCoolingDown(secondKv),
+        'a different namespace object must observe the shared cooldown');
+      await secondStorage.put('quota-key', 'value').catch(() => undefined);
+      assert(secondAttempts === 0,
+        'a second KVStorage instance must skip its put while the shared cooldown is active');
+      const secondKvWithMark = {
+        get: async () => null,
+        put: async () => {
+          secondAttempts++;
+          throw Object.assign(new Error('write rejected'), { status: 429 });
+        },
+      };
+      const sharedStorage = new KVStorage(secondKvWithMark);
+      await sharedStorage.put('quota-key', 'value').catch(() => undefined);
+      assert(secondAttempts === 0,
+        'a shared cooldown must stop a fresh namespace object from issuing another put');
+
+      let customReads = 0;
+      const customKv = { get: async () => null, put: async () => undefined };
+      registerKVWriteQuotaControl(customKv, {
+        async readCooldown() {
+          customReads++;
+          return true;
+        },
+        async reportFailure() {},
+        async reportSuccess() {},
+      });
+      registerDefaultKVWriteQuotaControl(customKv);
+      assert(await isKVWriteQuotaCoolingDown(customKv),
+        'registering the default control must not replace an existing custom control');
+      assert(customReads === 1,
+        'the existing custom control must be the one consulted after re-registration');
+    } finally {
+      if (originalCaches === undefined) {
+        delete globalThis.caches;
+      } else {
+        globalThis.caches = originalCaches;
+      }
+    }
   }
 
   console.log('regression: dirty marker forced-write checks passed');

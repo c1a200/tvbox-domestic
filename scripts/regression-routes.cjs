@@ -2354,6 +2354,60 @@ async function readSites(response) {
   }
 
   {
+    // MacCMS 代理搜索：逐字模糊的上游结果必须按关键词收敛，XML 出口改走 JSON，
+    // 不支持搜索的上游返回空结果而不是目录列表。
+    const originalFetch = global.fetch;
+    const requested = [];
+    const fuzzyList = [
+      { vod_id: 1, vod_name: '庆余年第二季' },
+      { vod_id: 2, vod_name: '庆余年第一季' },
+      { vod_id: 3, vod_name: '宝庆码头第一季' },
+      { vod_id: 4, vod_name: '武松斗杀西门庆' },
+      { vod_id: 5, vod_name: '大秦赋' },
+    ];
+    global.fetch = async (url) => {
+      requested.push(String(url));
+      return new Response(
+        JSON.stringify({ code: 1, page: 1, pagecount: 5, limit: 20, total: fuzzyList.length, list: fuzzyList }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+    };
+    try {
+      const seeded = makeApp();
+      seeded.storage.data.set('maccms_sources', JSON.stringify([
+        { key: 'liangzi', name: '量子资源', api: 'https://up.example/api.php/provide/vod/from/x/at/xml/' },
+      ]));
+      const res = await seeded.app.request('https://box.example/api/liangzi?ac=detail&wd=' + encodeURIComponent('庆余年'));
+      assert(res.status === 200, 'maccms proxy search should return 200');
+      assert(requested.length === 1 && /at\/json/.test(requested[0]) && !/at\/xml/.test(requested[0]),
+        'maccms proxy should request the JSON outlet for XML sources: ' + requested[0]);
+      const body = await res.json();
+      const names = body.list.map((item) => item.vod_name);
+      assert(names.length === 2 && names.every((name) => name.includes('庆余年')),
+        'maccms proxy search must drop titles unrelated to the keyword: ' + JSON.stringify(names));
+      assert(body.total === 2, 'maccms proxy search must recompute total after filtering');
+    } finally {
+      global.fetch = originalFetch;
+    }
+
+    const originalFetch2 = global.fetch;
+    global.fetch = async () => new Response('暂不支持搜索', { status: 200, headers: { 'Content-Type': 'text/plain' } });
+    try {
+      const seeded = makeApp();
+      seeded.storage.data.set('maccms_sources', JSON.stringify([
+        { key: 'wujin', name: '无尽资源站', api: 'https://up.example/api.php/at/json/' },
+      ]));
+      const res = await seeded.app.request('https://box.example/api/wujin?ac=detail&wd=' + encodeURIComponent('庆余年'));
+      assert(res.status === 200, 'unsupported maccms search should still return 200');
+      const body = await res.json();
+      assert(Array.isArray(body.list) && body.list.length === 0 && body.total === 0,
+        'unsupported maccms search must return an empty list, not a catalog');
+    } finally {
+      global.fetch = originalFetch2;
+    }
+  }
+
+  {
     const { app } = makeApp({
       distribution: { ...distribution, requireAuth: true },
     });

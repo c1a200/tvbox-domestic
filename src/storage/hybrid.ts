@@ -6,6 +6,7 @@
 // 和可重建索引只留本地，避免定时测速/JAR 预热把 Cloudflare 免费额度耗尽。
 
 import type { Storage } from './interface';
+import { isKVWriteQuotaError } from './kv';
 
 const REMOTE_RETRY_COOLDOWN_MS = 60_000;
 const QUOTA_COOLDOWN_MS = 6 * 60 * 60 * 1000;
@@ -225,7 +226,7 @@ export class HybridStorage implements Storage {
   private markRemoteFailure(err: unknown): void {
     const now = Date.now();
     const message = errorMessage(err);
-    const quotaLimited = /(?:^|\D)429(?:\D|$)|10048|free usage limit|usage limit/i.test(message);
+    const quotaLimited = isKVWriteQuotaError(err);
     const cooldownMs = quotaLimited ? QUOTA_COOLDOWN_MS : REMOTE_RETRY_COOLDOWN_MS;
     const quotaCooling = this.isRemoteQuotaCoolingDown();
     this.lastRemoteError = message;
@@ -500,11 +501,11 @@ export class HybridStorage implements Storage {
     void this.flushRemoteWrites();
   }
 
-  async getDiagnostics(): Promise<Record<string, unknown>> {
+  async getDiagnostics(options: { includeWriteStats?: boolean } = {}): Promise<Record<string, unknown>> {
     await this.ensureOutboxLoaded();
     let remoteDiagnostics: Record<string, unknown> = {};
     try {
-      remoteDiagnostics = (await this.remote.getDiagnostics?.()) || {};
+      remoteDiagnostics = (await this.remote.getDiagnostics?.(options)) || {};
     } catch (err) {
       this.lastRemoteError = errorMessage(err);
       this.lastRemoteErrorAt = new Date().toISOString();

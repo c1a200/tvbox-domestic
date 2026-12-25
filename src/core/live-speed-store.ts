@@ -179,7 +179,13 @@ export async function publishSpeedSnapshot(
   stats: ChannelQualitySnapshotStats,
 ): Promise<ChannelQualitySnapshot> {
   const previous = await loadPublishedSpeedSnapshot(storage);
-  const publishedAt = new Date().toISOString();
+  const mapChanged = !previous || JSON.stringify(previous.map) !== JSON.stringify(map);
+  // Bounded/incremental passes report a fresh startedAt/finishedAt/durationMs
+  // every run. If the ranking itself did not change, keep the previous
+  // publishedAt and snapshot bytes so observers do not trigger a KV write.
+  const publishedAt = mapChanged || stats.evaluationMode === 'full'
+    ? stats.finishedAt || new Date().toISOString()
+    : previous?.publishedAt || stats.finishedAt || new Date().toISOString();
   const previousFullPublishedAt = previous?.lastFullPublishedAt
     || (previous?.stats.evaluationMode === 'full' ? previous.publishedAt : undefined);
   const lastFullPublishedAt = stats.evaluationMode === 'full'
@@ -199,7 +205,27 @@ export async function publishSpeedSnapshot(
     map,
     stats,
   };
-  await storage.put(KV_CHANNEL_QUALITY_SNAPSHOT, JSON.stringify(snapshot));
+  // Full evaluation also refreshes lastFullPublishedAt, so it must persist the
+  // new proof timestamp even if speeds are identical.
+  const snapshotChanged = mapChanged
+    || !previous
+    || (stats.evaluationMode === 'full' && previous.lastFullPublishedAt !== lastFullPublishedAt);
+  if (snapshotChanged) {
+    await storage.put(KV_CHANNEL_QUALITY_SNAPSHOT, JSON.stringify(snapshot));
+  }
+  if (!mapChanged) {
+    // An unchanged incremental pass writes nothing and reports the timestamp
+    // already visible to readers. A full pass still proves a new completed
+    // evaluation, so callers must receive the newly persisted snapshot.
+    if (!snapshotChanged) {
+      return {
+        ...(previous as ChannelQualitySnapshot),
+        stats,
+        publishedAt: previous?.publishedAt || publishedAt,
+      };
+    }
+    return snapshot;
+  }
   try {
     await saveSpeedMap(storage, map);
   } catch (err) {

@@ -63,10 +63,48 @@ export function livePrepareStateMatchesInputs(
   state: LivePrepareState | null,
   inputSet: LivePrepareInputSet | null,
 ): boolean {
+  // 只比较源 URL 签名：聚合每次都会重写输入清单并生成新的 updatedAt，
+  // 若把时间戳也算作输入变化，源集合未变也会每天全量重跑一轮准备，
+  // 每批一次的 prepare state / manifest 写入会很快耗尽免费 KV 配额。
   return !!state
     && !!inputSet
-    && state.sourceSignature === inputSet.signature
-    && state.inputUpdatedAt === inputSet.updatedAt;
+    && state.sourceSignature === inputSet.signature;
+}
+
+/**
+ * 完整一轮的复用窗口。源 URL 不变时不再每天重新下载全部直播源：
+ * 一轮完整准备要为每个可下发源写一份正文，免费 KV 每天只有 1000 次写入，
+ * 每天重跑一轮就会吃掉大半额度。默认 7 天，可用 LIVE_PREPARE_REUSE_HOURS 调整。
+ */
+const DEFAULT_PREPARE_REUSE_HOURS = 168;
+
+function prepareReuseWindowMs(): number {
+  const raw = typeof process !== 'undefined' ? process.env?.LIVE_PREPARE_REUSE_HOURS : undefined;
+  const parsed = raw ? Number.parseInt(raw, 10) : Number.NaN;
+  const hours = Number.isFinite(parsed) && parsed >= 1 ? parsed : DEFAULT_PREPARE_REUSE_HOURS;
+  return hours * 60 * 60 * 1000;
+}
+
+export const LIVE_PREPARE_REUSE_WINDOW_MS = prepareReuseWindowMs();
+
+function prepareStateIsStale(state: LivePrepareState | null, nowMs: number): boolean {
+  const updatedAt = state?.updatedAt ? Date.parse(state.updatedAt) : Number.NaN;
+  // 旧状态没有可解析的时间戳时视为过期，保证一次完整恢复。
+  if (!Number.isFinite(updatedAt)) return true;
+  return nowMs - updatedAt >= LIVE_PREPARE_REUSE_WINDOW_MS;
+}
+
+/**
+ * 判断一次直播准备调用是否必须开新一轮：输入签名变化、上一轮未完成，
+ * 或完整一轮已超过复用窗口。
+ */
+export function livePrepareNeedsNewRound(
+  state: LivePrepareState | null,
+  inputSet: LivePrepareInputSet | null,
+  nowMs = Date.now(),
+): boolean {
+  if (!livePrepareStateMatchesInputs(state, inputSet)) return true;
+  return state?.complete !== true || prepareStateIsStale(state, nowMs);
 }
 
 function sourceSignature(sources: readonly LiveSourceInput[]): string {
@@ -93,8 +131,9 @@ export async function prepareLiveSourcesChunk(
   const total = sources.length;
   const signature = sourceSignature(sources);
   const previous = parseState(await storage.get(KV_LIVE_PREPARE_STATE));
-  const sameSourceSet = previous?.sourceSignature === signature
-    && (!options.inputUpdatedAt || previous?.inputUpdatedAt === options.inputUpdatedAt);
+  // 同一批 URL 的上一轮结果可跨天复用；只有游标未完成、签名变化或
+  // 超过复用窗口才重新下载。
+  const sameSourceSet = previous?.sourceSignature === signature;
   const startsNewRound = !sameSourceSet || previous?.complete === true;
   if (startsNewRound) {
     // 新一轮必须先裁剪上一轮已不存在的入口，防止幽灵源借旧 manifest/文本继续下发。
@@ -190,6 +229,14 @@ export async function prepareLiveSourcesChunk(
   const nextCursor = Math.min(total, start + batch.length);
   const baseReady = startsNewRound ? 0 : (previous?.ready ?? 0);
   const baseFailed = startsNewRound ? 0 : (previous?.failed ?? 0);
+  const nextComplete = total === 0 || nextCursor >= total;
+  const nextReady = baseReady + ready;
+  const nextFailed = baseFailed + failed;
+  if (!startsNewRound && previous && batch.length === 0
+    && previous.cursor === nextCursor && previous.complete === nextComplete) {
+    // 进度没有变化时保留旧时间戳，避免仅刷新 updatedAt 就消耗一次写入。
+    return previous;
+  }
   const next: LivePrepareState = {
     cursor: nextCursor,
     sourceSignature: signature,
@@ -197,9 +244,9 @@ export async function prepareLiveSourcesChunk(
     updatedAt: new Date().toISOString(),
     processed: nextCursor,
     total,
-    ready: baseReady + ready,
-    failed: baseFailed + failed,
-    complete: total === 0 || nextCursor >= total,
+    ready: nextReady,
+    failed: nextFailed,
+    complete: nextComplete,
   };
   await storage.put(KV_LIVE_PREPARE_STATE, JSON.stringify(next));
   return next;
@@ -292,24 +339,6 @@ async function rebuildPreparedLiveOutput(
   };
 }
 
-async function recordDeferredPrepareReport(
-  storage: Storage,
-  sources: readonly LiveSourceInput[],
-  state: LivePrepareState,
-  readyEntries: LiveProxyManifestEntry[],
-): Promise<void> {
-  await storage.put(KV_LIVE_MERGE_REPORT, JSON.stringify({
-    updatedAt: new Date().toISOString(),
-    mode: (await storage.get(KV_LIVE_MERGE_MODE)) === 'merged' ? 'merged' : 'separated',
-    platform: 'cloudflare',
-    sources: sources.length,
-    prepare: state,
-    textReady: readyEntries.length,
-    distributable: readyEntries.length,
-    rebuildDeferred: true,
-  }));
-}
-
 /**
  * 读取持久化输入清单并推进一个分片，然后把本批成功文本立即接入统一
  * 候选树与运行时输出。这个函数不参与聚合主流程，避免下载直播源把
@@ -337,9 +366,7 @@ export async function runLivePrepareChunk(
     return rebuildPreparedLiveOutput(storage, sources, previousState, readyEntries);
   }
   // 已完成且输入未变时复用结果；避免手动重复调用接口触发新一轮全量下载。
-  if (!options.forceNewRound
-    && previousState?.complete === true
-    && livePrepareStateMatchesInputs(previousState, inputSet)) {
+  if (!options.forceNewRound && previousState && !livePrepareNeedsNewRound(previousState, inputSet)) {
     const readyEntries = await listLiveProxyEntries(storage);
     if (options.deferRebuild) {
       return {
@@ -386,7 +413,8 @@ export async function runLivePrepareChunk(
   });
   const readyEntries = await listLiveProxyEntries(storage);
   if (options.deferRebuild) {
-    await recordDeferredPrepareReport(storage, sources, state, readyEntries);
+    // 中间分片只写 live_prepare_state（恢复游标必需）；诊断报告等 complete
+    // 后由 rebuildPreparedLiveOutput 写一次，避免每批都因新时间戳多一次 PUT。
     return {
       state,
       readyEntries,

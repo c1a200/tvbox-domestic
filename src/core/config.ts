@@ -107,6 +107,8 @@ export const KV_SEARCH_QUALITY_CANDIDATES = 'search_quality_candidates'; // 内�
 export const KV_SEARCH_QUALITY_SNAPSHOT = 'search_quality_snapshot'; // 最近一次质量分级快照
 export const KV_SEARCH_QUALITY_SCHEDULE = 'search_quality_schedule'; // 全量质量分级计划
 export const KV_SEARCH_QUALITY_STATUS = 'search_quality_status'; // 质量分级任务状态
+// 手动诊断时落盘的阶段埋点，用于定位分片被平台掐断的位置。
+export const KV_QUALITY_DEBUG_TRACE = 'quality_debug_trace';
 export const KV_SEARCH_QUOTA_REPORT = 'search_quota_report';
 export const KV_PARSE_HEALTH_REPORT = 'parse_health_report';
 
@@ -129,6 +131,7 @@ export const KV_LIVE_MERGED_TXT_VERSION = 'live_merged_txt_version'; // 预生�
 export const KV_LIVE_RUNTIME_TXT_VERSION = 'live_runtime_txt_version'; // 实时解析直播 TXT 对应版本
 // CF 分离模式：每个 /live/<key> 的预构建过滤后 TXT（仅 CF 写入/读取）
 export const KV_LIVE_TEXT_PREFIX = 'live_txt:'; // live_txt:<key> -> 过滤后的直播 TXT
+export const KV_KV_WRITE_STATS = 'kv_write_stats'; // 每日 KV 写入计数（按 key 统计），用于核对免费配额热点
 
 // 聚合日志
 export const KV_AGG_LOGS = 'agg_logs';

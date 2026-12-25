@@ -14,7 +14,9 @@ const JAR_URL_INDEX_VERSION = 'jar-url-index-v1';
 const JAR_PREFETCH_CONCURRENCY = 3;
 const JAR_PREFETCH_TIMEOUT_MS = 8000;
 const JAR_PREFETCH_MAX_BYTES = 8 * 1024 * 1024;
-export const JAR_PREFETCH_CF_MAX_ENTRIES = 24;
+// CF 免费 KV 每天只有 1000 次写入，每个 jar_bin 落盘都算一次。就绪索引会跳过
+// 已缓存的 JAR，这里只限制“单轮最多补几个新包”，避免一次聚合吃掉大块额度。
+export const JAR_PREFETCH_CF_MAX_ENTRIES = 8;
 export const JAR_PREFETCH_NODE_MAX_ENTRIES = 64;
 
 /**

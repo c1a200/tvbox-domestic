@@ -52,8 +52,14 @@ function memoryStorage(seed = {}) {
   const memory = new Map(Object.entries(seed));
   return {
     memory,
+    writes: [],
+    putCalls: 0,
     async get(key) { return memory.has(key) ? memory.get(key) : null; },
-    async put(key, value) { memory.set(key, String(value)); },
+    async put(key, value) {
+      this.putCalls++;
+      this.writes.push(key);
+      memory.set(key, String(value));
+    },
   };
 }
 
@@ -112,6 +118,62 @@ async function testPublishedSnapshotStaysStableDuringWorkingRun() {
   });
   assert(fingerprintBefore === fingerprintAfter,
     'output fingerprints must ignore the incomplete working cache');
+}
+
+async function testUnchangedSnapshotsAvoidWritesAndFullProofPersists() {
+  const storage = memoryStorage();
+  const ranking = {
+    'https://stable.example/live.m3u8': successEntry(120, '2026-11-03T00:00:00.000Z'),
+  };
+  const stats = (mode, finishedAt) => ({
+    trigger: 'cron',
+    evaluationMode: mode,
+    startedAt: '2026-11-03T01:00:00.000Z',
+    finishedAt,
+    durationMs: 1000,
+    probed: 1,
+    success: 1,
+    failed: 0,
+    totalChannels: 1,
+  });
+
+  const initial = await publishSpeedSnapshot(storage, ranking, stats('incremental', '2026-11-03T01:01:00.000Z'));
+  const writesAfterInitial = storage.putCalls;
+  const repeated = await publishSpeedSnapshot(storage, { ...ranking }, stats('incremental', '2026-11-03T02:01:00.000Z'));
+  assert(storage.putCalls === writesAfterInitial,
+    'an unchanged incremental ranking must not write snapshot or legacy map');
+  assert(repeated.publishedAt === initial.publishedAt
+    && repeated.lastFullPublishedAt === undefined,
+  'an unchanged incremental pass must return the old published timestamp');
+  assert(JSON.parse(storage.memory.get('channel_quality_snapshot')).publishedAt === initial.publishedAt,
+    'an unchanged incremental pass must keep the stored published timestamp');
+
+  const writesBeforeFull = storage.putCalls;
+  const full = await publishSpeedSnapshot(storage, { ...ranking }, stats('full', '2026-11-03T03:01:00.000Z'));
+  const writesAfterFull = storage.putCalls;
+  assert(writesAfterFull - writesBeforeFull === 1,
+    'a full proof with unchanged map must write only the snapshot');
+  assert(storage.writes.slice(writesBeforeFull).join(',') === 'channel_quality_snapshot',
+    'a full proof must not rewrite the legacy speed map');
+  assert(full.publishedAt === '2026-11-03T03:01:00.000Z'
+    && full.lastFullPublishedAt === '2026-11-03T03:01:00.000Z',
+  'the returned full snapshot must expose the newly persisted proof timestamp');
+  const storedFull = JSON.parse(storage.memory.get('channel_quality_snapshot'));
+  assert(storedFull.publishedAt === full.publishedAt
+    && storedFull.lastFullPublishedAt === full.lastFullPublishedAt,
+  'the stored full snapshot must retain the new proof timestamp');
+
+  const writesBeforeChanged = storage.putCalls;
+  const changedMap = {
+    ...ranking,
+    'https://new.example/live.m3u8': successEntry(80, '2026-11-03T04:00:00.000Z'),
+  };
+  const changed = await publishSpeedSnapshot(storage, changedMap, stats('incremental', '2026-11-03T04:01:00.000Z'));
+  assert(storage.putCalls - writesBeforeChanged === 2,
+    'a changed map must publish both the snapshot and legacy map');
+  assert(changed.publishedAt === '2026-11-03T04:01:00.000Z'
+    && Object.keys(changed.map).length === 2,
+  'a changed map must return the newly published ranking');
 }
 
 function testFullAndIncrementalProbeFreshness() {
@@ -525,6 +587,7 @@ async function testNestedHlsInvalidEvidenceIsNotMasked() {
 
 async function main() {
   await testPublishedSnapshotStaysStableDuringWorkingRun();
+  await testUnchangedSnapshotsAvoidWritesAndFullProofPersists();
   testFullAndIncrementalProbeFreshness();
   testLineLimitsAreSlicesOfOneRanking();
   await testCandidatePoolKeepsMoreThan64Lines();

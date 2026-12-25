@@ -377,21 +377,32 @@ async function buildSnapshot(
   const fp = await fingerprint(storage, normalizedPolicy, selection.sourceTexts);
   const version = `${liveMergeMode}:${fp}`;
 
+  const nextTree = JSON.stringify(runtimeGroups);
   const previousTree = await storage.get(KV_CHANNEL_RUNTIME_TREE);
   const previousTxt = await storage.get(KV_LIVE_MERGED_TXT);
   const previousRuntimeTxt = await storage.get(KV_LIVE_RUNTIME_TXT);
   const previousFingerprint = await storage.get(KV_LIVE_OUTPUT_FINGERPRINT);
-  const changed = previousFingerprint !== fp || previousTree !== JSON.stringify(runtimeGroups) || previousTxt !== txt || previousRuntimeTxt !== txt;
+  const previousVersion = await storage.get(KV_LIVE_MERGED_TXT_VERSION);
+  const previousRuntimeVersion = await storage.get(KV_LIVE_RUNTIME_TXT_VERSION);
+  const changed = previousFingerprint !== fp
+    || previousTree !== nextTree
+    || previousTxt !== txt
+    || previousRuntimeTxt !== txt
+    || previousVersion !== version
+    || previousRuntimeVersion !== version;
 
   if (changed) {
-    await Promise.all([
-      storage.put(KV_CHANNEL_RUNTIME_TREE, JSON.stringify(runtimeGroups)),
-      storage.put(KV_LIVE_MERGED_TXT, txt),
-      storage.put(KV_LIVE_MERGED_TXT_VERSION, version),
-      storage.put(KV_LIVE_RUNTIME_TXT, txt),
-      storage.put(KV_LIVE_RUNTIME_TXT_VERSION, version),
-      storage.put(KV_LIVE_OUTPUT_FINGERPRINT, fp),
-    ]);
+    // 逐键对比真实旧值，只提交发生变化的那几个键。任意一次小幅变化
+    // 都重写 6 个键会让免费 KV 的每日 PUT 额度很快耗尽，也会触发
+    // 下游缓存把未变化的正文重新拉一遍。
+    const writes: Array<Promise<void>> = [];
+    if (previousTree !== nextTree) writes.push(storage.put(KV_CHANNEL_RUNTIME_TREE, nextTree));
+    if (previousTxt !== txt) writes.push(storage.put(KV_LIVE_MERGED_TXT, txt));
+    if (previousVersion !== version) writes.push(storage.put(KV_LIVE_MERGED_TXT_VERSION, version));
+    if (previousRuntimeTxt !== txt) writes.push(storage.put(KV_LIVE_RUNTIME_TXT, txt));
+    if (previousRuntimeVersion !== version) writes.push(storage.put(KV_LIVE_RUNTIME_TXT_VERSION, version));
+    if (previousFingerprint !== fp) writes.push(storage.put(KV_LIVE_OUTPUT_FINGERPRINT, fp));
+    await Promise.all(writes);
   }
 
   return {

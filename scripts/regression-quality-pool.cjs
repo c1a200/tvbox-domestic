@@ -699,6 +699,39 @@ assert(isHardJarProbeFailure({ key: 'x', siteKey: 'x', result: 'error', speedMs:
     }
   }
 
+  // Domestic probe budgets and the Worker deadline must coexist after syncing.
+  {
+    const store = { get: async () => null };
+    const sites = Array.from({ length: 8 }, (_, i) => ({
+      key: 'deadline-' + i, name: 'Budget ' + i, type: 3, api: 'csp_Test',
+      jar: 'https://jar.example/budget.jar',
+    }));
+    const originalFetch = global.fetch;
+    try {
+      let calls = 0;
+      global.fetch = async () => { calls++; throw new Error('expired deadline must not fetch'); };
+      const skipped = await probeJarHealth(store, sites, new Map(), undefined, {
+        budgetMs: 45000, deadline: Date.now() - 1,
+      });
+      assert(calls === 0 && skipped.size === sites.length
+        && [...skipped.values()].every((entry) => entry.result === 'not_probed'),
+      'an expired Worker deadline must override the domestic budget and report every skipped source');
+      const zip = new Uint8Array(22);
+      zip.set([0x50, 0x4b, 0x05, 0x06]);
+      global.fetch = async () => { calls++; return new Response(zip, { status: 200 }); };
+      const progress = [];
+      const ready = await probeJarHealth(store, sites, new Map(), undefined, {
+        budgetMs: 1000, deadline: Date.now() + 5000,
+        onProgress: (completed, total) => progress.push([completed, total]),
+      });
+      assert(calls === 1 && ready.size === sites.length
+        && [...ready.values()].every((entry) => entry.result === 'ok'),
+      'shared JAR results must reach all domestic sources while honoring both budgets');
+      assert(JSON.stringify(progress) === '[[1,1]]',
+        'domestic progress must count each shared JAR exactly once');
+    } finally { global.fetch = originalFetch; }
+  }
+
   console.log('regression: quality pool freshness checks passed');
 })().catch((error) => {
   console.error(error);

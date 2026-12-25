@@ -1,6 +1,6 @@
 {
-  "generatedAt": "2026-12-21T12:49:09.086Z",
-  "generatedAtLocal": "2026/12/21 20:49:09",
+  "generatedAt": "2026-12-25T11:27:12.327Z",
+  "generatedAtLocal": "2026/12/25 19:27:12",
   "pagesBase": "https://c1a200.github.io/tvbox-domestic",
   "configUrl": "https://c1a200.github.io/tvbox-domestic/config.json",
   "sourceDirty": false,
@@ -11,14 +11,14 @@
     "removedForJar": 0,
     "removedForLocalUrl": 0
   },
-  "parses": 3,
+  "parses": 1,
   "lives": [
     {
       "name": "直播(聚合)",
       "key": "aggregate",
       "url": "https://c1a200.github.io/tvbox-domestic/live/aggregate.txt",
-      "channels": 6574,
-      "urls": 6487
+      "channels": 6608,
+      "urls": 6521
     }
   ],
   "jars": {

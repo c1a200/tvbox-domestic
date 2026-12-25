@@ -347,6 +347,37 @@ export async function shouldRunQualityNow(storage: Storage, now = new Date(), ti
   return next <= now.getTime();
 }
 
+/**
+ * 分片失败后的退避：把已经到期的计划时间推到未来。
+ *
+ * 计划时间停留在过去时，每 2 分钟一次的定时 tick 都会判定“到期”并重新
+ * 开始一轮，失败一次就多两次写入，单日足以耗尽免费 KV 配额。
+ */
+export async function deferQualitySchedule(
+  storage: Storage,
+  delayMs: number,
+): Promise<void> {
+  const raw = await storage.get(KV_SEARCH_QUALITY_SCHEDULE);
+  if (!raw) return;
+  try {
+    const schedule = JSON.parse(raw) as SearchQualitySchedule;
+    const nowMs = Date.now();
+    const until = new Date(nowMs + delayMs).toISOString();
+    const nextRunAt = schedule.nextRunAt && Date.parse(schedule.nextRunAt) > nowMs
+      ? schedule.nextRunAt
+      : until;
+    const nextFullRunAt = schedule.nextFullRunAt && Date.parse(schedule.nextFullRunAt) > nowMs
+      ? schedule.nextFullRunAt
+      : until;
+    if (nextRunAt === schedule.nextRunAt && nextFullRunAt === schedule.nextFullRunAt) return;
+    schedule.nextRunAt = nextRunAt;
+    schedule.nextFullRunAt = nextFullRunAt;
+    await storage.put(KV_SEARCH_QUALITY_SCHEDULE, JSON.stringify(schedule));
+  } catch {
+    // 计划损坏时留给下一次正常读取重建，退避只是保护写入额度。
+  }
+}
+
 export async function shouldRunFullQualityNow(storage: Storage, now = new Date(), timezone = QUALITY_TIMEZONE): Promise<boolean> {
   const schedule = await loadQualitySchedule(storage, timezone);
   if (!schedule.enabled || !schedule.nextFullRunAt) return false;
@@ -1061,6 +1092,11 @@ export async function finishQualityRun(
   return status;
 }
 
+/** 分片阶段埋点接收器；同步落盘实现可在平台掐断后保留最后到达的阶段。 */
+export interface ChunkTrace {
+  push(label: string): void;
+}
+
 export async function runQualityGradingChunk(
   storage: Storage,
   sites: TVBoxSite[],
@@ -1069,8 +1105,19 @@ export async function runQualityGradingChunk(
   requestedMode: SearchQualityRunMode = 'candidate',
   timezone = QUALITY_TIMEZONE,
   globalSpider?: string,
-  options: { prioritizeProbeable?: boolean; groupProbeResources?: boolean } = {},
+  options: {
+    prioritizeProbeable?: boolean;
+    groupProbeResources?: boolean;
+    /** 单个分片最多处理多少个需要下载 JAR 的分组。 */
+    maxJarBatches?: number;
+    /** 单个分片的总时间预算；到点即停止新的探测并落盘已有结果。 */
+    budgetMs?: number;
+    /** 诊断用：记录分片各阶段的相对耗时。 */
+    trace?: ChunkTrace;
+  } = {},
 ): Promise<{ done: boolean; cursor: number; processed: number; targetTotal: number; mode: SearchQualityRunMode; snapshot?: SearchQualitySnapshot }> {
+  const chunkStartedAt = Date.now();
+  const mark = (label: string) => { options.trace?.push(label + '@' + (Date.now() - chunkStartedAt) + 'ms'); };
   const allSearchable = collectSearchableSites(sites);
   const previous = await loadQualityPool(storage);
   const previousEntries = new Map((previous?.entries || []).map((entry) => [entry.key, entry]));
@@ -1109,12 +1156,41 @@ export async function runQualityGradingChunk(
     return { done: true, cursor: targetTotal, processed: 0, targetTotal, mode, snapshot };
   }
 
-  const selectedBatches = batches.slice(start, start + Math.max(1, batchSize));
+  // JAR 分组每个都要下载远程包（最坏 16 秒），一次取满 16 个必然超出单次
+  // 调用的存活时间，分片被掐断后游标永远停在同一个位置。这里限制单片的
+  // JAR 分组数量，让每一片都能在预算内完成并落盘。
+  const maxJarBatches = options.maxJarBatches !== undefined && Number.isFinite(options.maxJarBatches)
+    ? Math.max(1, Math.floor(options.maxJarBatches))
+    : Number.POSITIVE_INFINITY;
+  const selectedBatches: TVBoxSite[][] = [];
+  let jarBatches = 0;
+  for (let index = start; index < batches.length && selectedBatches.length < Math.max(1, batchSize); index++) {
+    const group = batches[index];
+    if (!isSiteProbeable(group[0])) {
+      if (jarBatches >= maxJarBatches) break;
+      jarBatches++;
+    }
+    selectedBatches.push(group);
+  }
   const batch = selectedBatches.flat();
-  const probeMap = await batchSiteSpeedTest(batch, 3000, true, 6, 25000);
+  mark('selected:' + selectedBatches.length + ':jar=' + jarBatches + ':sites=' + batch.length);
+  const budgetMs = options.budgetMs !== undefined && Number.isFinite(options.budgetMs) && options.budgetMs > 0
+    ? options.budgetMs
+    : 0;
+  const deadline = budgetMs > 0 ? chunkStartedAt + budgetMs : Number.POSITIVE_INFINITY;
+  // 测速与 JAR 预检共享同一份预算：测速不能把 JAR 预检的时间全部吃掉。
+  const speedBudgetMs = Number.isFinite(deadline)
+    ? Math.max(3000, Math.min(25000, deadline - Date.now() - 6000))
+    : 25000;
+  const probeMap = await batchSiteSpeedTest(batch, 3000, true, 6, speedBudgetMs);
+  mark('speed-done');
   const healthMap = await loadHealthMap(storage);
-  const jarProbeMap = await probeJarHealth(storage, batch, previousEntries, resolvedGlobalSpider);
+  const jarProbeMap = await probeJarHealth(storage, batch, previousEntries, resolvedGlobalSpider, {
+    deadline: Number.isFinite(deadline) ? Math.max(Date.now(), deadline - 2000) : undefined,
+  });
+  mark('jar-probe-done:' + jarProbeMap.size);
   const entries = buildQualityEntries(allSearchable, probeMap, previousEntries, healthMap, jarProbeMap, resolvedGlobalSpider);
+  mark('entries-built');
   const hasFreshEvidence = hasFreshSiteProbe(probeMap)
     || hasFreshJarProbe(jarProbeMap, previousEntries);
   const snapshot = buildSnapshot(
@@ -1124,6 +1200,7 @@ export async function runQualityGradingChunk(
     hasFreshEvidence ? new Date().toISOString() : (previous?.updatedAt || ''),
   );
   await persistQualitySnapshot(storage, snapshot);
+  mark('snapshot-persisted');
   const done = start + selectedBatches.length >= targetTotal;
   // 候选快照在同一次分片运行中保持不变，仅在起点或终点落盘，避免重复占用 KV。
   if (start === 0 || done) await persistQualityCandidates(storage, allSearchable);

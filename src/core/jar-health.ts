@@ -24,13 +24,17 @@ export interface JarProbeResult {
 
 const JAR_PROBE_TIMEOUT_MS = 8000;
 const JAR_PROBE_MAX_BYTES = 8 * 1024 * 1024;
-const JAR_PROBE_CONCURRENCY = 6;
+// MD5 是纯 JS 实现，几 MB 的包会吃掉可观的 CPU 与内存。超过这个体积只做
+// ZIP 结构校验，不再把整包复制一份去算摘要。
+const JAR_PROBE_MD5_MAX_BYTES = 4 * 1024 * 1024;
+const JAR_PROBE_CONCURRENCY = 3;
 const JAR_RESOLVE_CONCURRENCY = 8;
 const JAR_PROBE_SUCCESS_CACHE_MS = 6 * 60 * 60 * 1000;
 const JAR_PROBE_FAILURE_CACHE_MS = 60 * 60 * 1000;
 const JAR_PROBE_DEFAULT_BUDGET_MS = 45 * 1000;
 
 export interface JarProbeHealthOptions {
+  deadline?: number;
   budgetMs?: number;
   onProgress?: (completed: number, total: number) => void;
 }
@@ -177,7 +181,7 @@ export function isRemoteJarSite(site: TVBoxSite, globalSpider?: string): boolean
  * - ok 结果复用 6 小时，error/timeout 只复用 60 分钟；
  * - 代理缓存已 ready 只作为元数据，不会让历史失败结果永久失效；
  * - 失败/超时记录为软降级，不把站点直接删除；
- * - 每个 JAR 最多下载 8MB，并发 6；同一 URL 只下载一次；
+ * - 每个 JAR 最多下载 8MB，并发 3；同一 URL 只下载一次；
  * - 超出总预算时保留已有结论，剩下的标记为未探测，避免拖住整轮聚合。
  */
 export async function probeJarHealth(
@@ -228,27 +232,51 @@ export async function probeJarHealth(
 
   let cursor = 0;
   let completed = 0;
-  const deadline = Date.now() + Math.max(1_000, options.budgetMs ?? JAR_PROBE_DEFAULT_BUDGET_MS);
+  const deadline = Math.min(options.deadline ?? Number.POSITIVE_INFINITY, Date.now() + Math.max(1_000, options.budgetMs ?? JAR_PROBE_DEFAULT_BUDGET_MS));
   const processedUrls = new Set<string>();
   // Multiple sites (for example csp_* entries backed by the global spider)
   // can reference the same JAR URL. Download each URL once per probe round.
   const fetchedByUrl = new Map<string, Promise<Awaited<ReturnType<typeof fetchJarProbe>>>>();
+  // 同一个 JAR 常被几十个站点共享。校验结果按 URL 记忆化，否则每个站点都
+  // 重新哈希整包，单次调用的 CPU/内存预算会被瞬间耗尽，分片永远落不了盘。
+  const validationByUrl = new Map<string, { md5?: string; zipValid?: boolean }>();
   const workers = Array.from({ length: Math.min(JAR_PROBE_CONCURRENCY, tasks.length) }, async () => {
     while (cursor < tasks.length) {
-      if (Date.now() >= deadline) break;
+      // 超过本轮时间预算就不再发起新的下载：单个 JAR 最坏要 16 秒（两次
+      // 8 秒超时），16 个分组足以让整个分片被平台掐断，游标永远落不了盘。
+      // 宁可这一轮不判 JAR，也不能让分片整体失败。
+      if (Date.now() >= deadline) return;
       const task = tasks[cursor++];
       if (!task) break;
       let pending = fetchedByUrl.get(task.url);
       if (!pending) {
-        pending = fetchJarProbe(task.url);
+        const remaining = deadline - Date.now();
+        const timeoutMs = Number.isFinite(remaining)
+          ? Math.max(1000, Math.min(JAR_PROBE_TIMEOUT_MS, remaining))
+          : JAR_PROBE_TIMEOUT_MS;
+        pending = fetchJarProbe(task.url, timeoutMs);
         fetchedByUrl.set(task.url, pending);
       }
       const probe = await pending;
       const isFirstForUrl = !processedUrls.has(task.url);
       processedUrls.add(task.url);
       const parsed = parseSpiderString(task.raw);
-      const md5Ok = parsed.md5 && probe.bytes ? md5Hex(probe.bytes).toLowerCase() === parsed.md5.trim().toLowerCase() : undefined;
-      const zipValid = probe.bytes ? isValidZip(probe.bytes) : undefined;
+      let validation = validationByUrl.get(task.url);
+      if (!validation) {
+        validation = { zipValid: probe.bytes ? isValidZip(probe.bytes) : undefined };
+        validationByUrl.set(task.url, validation);
+      }
+      let md5Ok: boolean | undefined;
+      if (parsed.md5 && probe.bytes) {
+        if (probe.bytes.byteLength > JAR_PROBE_MD5_MAX_BYTES) {
+          // 大包跳过摘要，只保留 ZIP 结构结论，避免把分片 CPU 打满。
+          md5Ok = undefined;
+        } else {
+          if (!validation.md5) validation.md5 = md5Hex(probe.bytes);
+          md5Ok = validation.md5.toLowerCase() === parsed.md5.trim().toLowerCase();
+        }
+      }
+      const zipValid = validation.zipValid;
       const result: JarProbeResult = {
         key: task.key || task.site.key,
         siteKey: task.site.key,

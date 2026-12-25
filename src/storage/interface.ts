@@ -8,5 +8,15 @@ export interface Storage {
   put(key: string, value: string): Promise<void>;
   // 绕过“值未变化则跳过写”的优化，仅用于必须确保状态切换落盘的键。
   putForced?(key: string, value: string): Promise<void>;
-  getDiagnostics?(): Record<string, unknown> | Promise<Record<string, unknown>>;
+  getDiagnostics?(options?: { includeWriteStats?: boolean }): Record<string, unknown> | Promise<Record<string, unknown>>;
+  // 已落盘的当日写入统计（可能落后于当前实例，用于判断配额余量）。
+  getStoredWriteStats?(): Promise<Record<string, unknown> | null>;
+  // 账号级当日写入用量：先同步落盘计数再叠加本实例增量，跨 isolate 合并。
+  getAccountWriteUsage?(): Promise<{
+    day: string;
+    used: number;
+    budget: number;
+    hardLimit: number;
+    remaining: number;
+  } | null>;
 }

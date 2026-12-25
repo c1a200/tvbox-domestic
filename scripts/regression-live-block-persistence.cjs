@@ -94,5 +94,30 @@ class MemoryStorage {
   await saveLiveDistribution(capped, { blockedKeys: ['saved-after-budget'] });
   assert(JSON.parse(await cappedRemote.get('live_distribution')).blockedKeys.includes('saved-after-budget'),
     'critical user saves must remain available after the derived budget is exhausted');
+
+  const quotaLocal = new MemoryStorage();
+  const quotaRemote = new MemoryStorage();
+  let quotaAttempts = 0;
+  quotaRemote.put = async () => {
+    quotaAttempts++;
+    throw Object.assign(new Error('write rejected while daily limit is exhausted'), { status: 429 });
+  };
+  const quotaStorage = new HybridStorage(quotaLocal, quotaRemote);
+  await saveLiveDistribution(quotaStorage, { blockedKeys: ['quota-first'] });
+  const quotaDiagnostics = await quotaStorage.getDiagnostics();
+  assert(quotaAttempts === 1 && quotaDiagnostics.remoteCoolingDown === true,
+    'a structured 429 must enter the shared quota cooldown after one failed write');
+  const quotaBlockedUntil = Date.parse(quotaDiagnostics.remoteQuotaBlockedUntil);
+  assert(Number.isFinite(quotaBlockedUntil) && quotaBlockedUntil - Date.now() > 5 * 60 * 60 * 1000,
+    'quota cooldown must last about six hours');
+  await saveLiveDistribution(quotaStorage, { blockedKeys: ['quota-latest'] });
+  assert(quotaAttempts === 1,
+    'a critical save during quota cooldown must not attempt another remote put');
+  const quotaOutbox = JSON.parse(await quotaLocal.get('__hybrid_outbox_index'));
+  assert(quotaOutbox.includes('live_distribution')
+    && await quotaLocal.get('__hybrid_outbox_value:live_distribution') !== null,
+  'the latest quota-blocked live policy must stay in the persistent outbox');
+  assert(JSON.parse(await quotaLocal.get('__hybrid_outbox_value:live_distribution')).blockedKeys.includes('quota-latest'),
+    'the outbox must retain the newest policy value while cooling down');
   console.log('regression: live block persistence checks passed');
 })().catch((error) => { console.error(error); process.exitCode = 1; });

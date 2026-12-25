@@ -740,7 +740,8 @@ export async function updateLiveProxyManifest(
   for (const entry of proxyEntries) {
     const text = validationUpdate.texts?.[entry.url];
     if (!text || !text.trim() || !text.includes('#genre#')) continue;
-    await storage.put(`${KV_LIVE_TEXT_PREFIX}${entry.key}`, text);
+    const textKey = `${KV_LIVE_TEXT_PREFIX}${entry.key}`;
+    if (await storage.get(textKey) !== text) await storage.put(textKey, text);
     entry.textReady = true;
   }
   for (const entry of proxyEntries) {
