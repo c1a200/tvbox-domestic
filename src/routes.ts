@@ -10,7 +10,7 @@ import { getRequestBaseUrl, applyBaseUrlPlaceholder, assertHostAllowed } from '.
 import { logger } from './core/logger';
 import { loadGroupOrder, saveGroupOrder } from './core/group-order';
 import { validateMacCMS } from './core/maccms';
-import { lookupJarUrl, isMd5Key, base64ToUint8Array, uint8ArrayToBase64, rewriteJarUrls, normalizeJarRequestKey, markJarReady, removeJarReady, parseSpiderString, KV_JAR_BIN_PREFIX } from './core/jar-proxy';
+import { lookupJarUrl, isMd5Key, base64ToUint8Array, uint8ArrayToBase64, rewriteJarUrls, normalizeJarRequestKey, markJarReady, removeJarReady, KV_JAR_BIN_PREFIX } from './core/jar-proxy';
 import { validateJarBytes } from './core/jar-validation';
 import { BASE_URL_PLACEHOLDER } from './core/config';
 import { lookupLiveSource, listLiveProxyEntries, listAllLiveProxyEntries, isLiveProxyEntryDistributable, recordLiveProxyValidation, removeLiveProxyEntry, updateLiveProxyManifest, parseLiveProxyManifest, KV_LIVE_PROXY_MANIFEST } from './core/live-source';
@@ -21,7 +21,7 @@ import { adminHtml } from './core/admin';
 import { dashboardHtml } from './core/dashboard';
 import { configEditorHtml } from './core/config-editor';
 import { siteFingerprint, loadBlacklist, saveBlacklist, saveRegexRule, deleteRegexRule, updateRegexRule, validateRegexRule, testRegexAgainstSites, applyBlacklist, type Blacklist } from './core/blacklist';
-import { loadSearchQuota, saveSearchQuota, applySiteBucketLimits, normalizeSiteBucketLimits, classifySearchSource, selectSiteDistribution, SEARCH_SOURCE_CATEGORIES, DEFAULT_STARTUP_REMOTE_TYPE3_LIMIT } from './core/search-quota';
+import { loadSearchQuota, saveSearchQuota, applySiteBucketLimits, normalizeSiteBucketLimits, classifySearchSource, selectSiteDistribution, SEARCH_SOURCE_CATEGORIES } from './core/search-quota';
 import {
   loadQualityCandidates,
   loadQualityPool,
@@ -159,22 +159,84 @@ function jarFailureResponse(c: any, retryAfterSeconds: number): Response {
 // - 支持搜索的源多为逐字 LIKE 模糊匹配，会带出大量与关键词无关的条目。
 // 这里在代理层统一收口：改 JSON 出口、按关键词过滤、搜索不支持时返回空结果。
 const MACCMS_XML_AT = /at\/xml(?=[/?]|$)/i;
+const STATELESS_MACCMS_KEY_PREFIX = '__maccms_';
 
 function normalizeMacCMSUpstream(api: string): string {
   return MACCMS_XML_AT.test(api) ? api.replace(MACCMS_XML_AT, 'at/json') : api;
 }
 
-/** 只保留标题命中关键词的条目；去空格并忽略大小写，避免格式差异漏掉。 */
+function isStandardMacCMSApi(api: string): boolean {
+  if (!api || api.includes('{{') || api.includes('}}')) return false;
+  const parsed = validatePublicHttpUrl(api);
+  return Boolean(parsed && /\/provide\/vod(?:\/|$)/i.test(parsed.pathname));
+}
+
+function encodeStatelessMacCMSKey(api: string): string {
+  const bytes = new TextEncoder().encode(api);
+  let binary = '';
+  for (const byte of bytes) binary += String.fromCharCode(byte);
+  const base64 = btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+  return `${STATELESS_MACCMS_KEY_PREFIX}${base64}`;
+}
+
+function decodeStatelessMacCMSKey(key: string): string | null {
+  if (!key.startsWith(STATELESS_MACCMS_KEY_PREFIX)) return null;
+  try {
+    const encoded = key.slice(STATELESS_MACCMS_KEY_PREFIX.length).replace(/-/g, '+').replace(/_/g, '/');
+    const padded = encoded + '='.repeat((4 - encoded.length % 4) % 4);
+    const binary = atob(padded);
+    const bytes = Uint8Array.from(binary, (char) => char.charCodeAt(0));
+    const api = new TextDecoder().decode(bytes);
+    return isStandardMacCMSApi(api) ? api : null;
+  } catch {
+    return null;
+  }
+}
+
+function normalizeMacCMSSearchText(value: unknown): string {
+  return typeof value === 'string'
+    ? value.normalize('NFKC').toLowerCase().replace(/[\s\p{P}\p{S}]+/gu, '')
+    : '';
+}
+
+/** 两段文本共享的最长连续片段长度，用于判断副标题是否只是营销话术。 */
+function longestCommonRun(left: string, right: string): number {
+  if (!left || !right) return 0;
+  const shorter = left.length <= right.length ? left : right;
+  const longer = left.length <= right.length ? right : left;
+  let best = 0;
+  for (let start = 0; start < shorter.length; start++) {
+    for (let length = best + 1; start + length <= shorter.length; length++) {
+      if (!longer.includes(shorter.slice(start, start + length))) break;
+      best = length;
+    }
+  }
+  return best;
+}
+
+/**
+ * 只保留标题命中关键词的条目；归一化空格、标点、大小写，避免格式差异漏掉。
+ * 副标题（vod_sub）常被上游写成营销话术，例如把「如懿传」标成「甄嬛传续集」，
+ * 因此副标题命中只有在标题本身与关键词共享至少两个连续字符时才认可。
+ */
 function filterMacCMSSearchResults(
   data: Record<string, unknown>,
   keyword: string,
 ): Record<string, unknown> {
-  const needle = keyword.replace(/\s+/g, '').toLowerCase();
+  const needle = normalizeMacCMSSearchText(keyword);
   const list = Array.isArray(data.list) ? data.list as Array<Record<string, unknown>> : null;
-  if (!list || !needle) return data;
+  if (!list) {
+    return { ...data, list: [], total: 0, pagecount: 0 };
+  }
+  if (!needle) return data;
   const filtered = list.filter((item) => {
-    const name = typeof item?.vod_name === 'string' ? item.vod_name : '';
-    return name.replace(/\s+/g, '').toLowerCase().includes(needle);
+    const name = normalizeMacCMSSearchText(item?.vod_name);
+    if (name.includes(needle)) return true;
+    const alias = normalizeMacCMSSearchText(item?.vod_en);
+    if (alias.includes(needle)) return true;
+    const sub = normalizeMacCMSSearchText(item?.vod_sub);
+    if (!sub.includes(needle)) return false;
+    return needle.length >= 3 && longestCommonRun(name, needle) >= 2;
   });
   const limit = Number(data.limit) > 0 ? Number(data.limit) : 20;
   const total = filtered.length;
@@ -194,7 +256,20 @@ function finalizeDeliveredConfig(parsed: TVBoxConfig): TVBoxConfig {
         && typeof site.api === 'string'
         && /^https?:\/\/[^?#]+\?$/i.test(site.api)
       ) {
-        return { ...site, api: site.api.slice(0, -1) };
+        site = { ...site, api: site.api.slice(0, -1) };
+      }
+      if (
+        (site.type === 0 || site.type === 1)
+        && site.searchable !== 0
+        && !site.jar?.trim()
+        && typeof site.api === 'string'
+        && isStandardMacCMSApi(site.api)
+      ) {
+        return {
+          ...site,
+          type: 1,
+          api: `${BASE_URL_PLACEHOLDER}/api/${encodeStatelessMacCMSKey(site.api)}`,
+        };
       }
       return site;
     });
@@ -1178,18 +1253,14 @@ export function createApp(deps: AppDeps): Hono {
     return parsed;
   }
   /**
-   * 客户端启动配置裁剪。完整聚合结果始终保存在 KV_MERGED_CONFIG，
+   * 客户端启动配置。完整聚合结果始终保存在 KV_MERGED_CONFIG，
    * 输入必须已经过 applySourceDistribution，避免全量快照在裁剪后重新补回。
    *
-   * 轻量模式：
-   * - 非远程 type3 的可搜索源只保留质量顺序前 maxStartupQuickSearch 个，
-   *   其余从根配置移除；原始 quickSearch=0 的普通可搜索源也不下发；
-   * - 置顶源始终保留；
-   * - 依赖远程 JAR/扩展的 type3 源默认不下发，置顶源除外，
-   *   预算内优先保留 jarProbeResult=ok 的源；
-   * - 不依赖远程扩展的本地功能性 type3 源保留；
-   * - 不可搜索且依赖远程扩展的 type3 源移除；
-   * - 完整源集合仍通过 /config-full.json 提供。
+   * 下发数量由分发阶段决定：设置具体数量就按质量顺序下发同样数量，
+   * 选择“全部”就下发全部合格源；这里不再有隐藏的数量上限，也不按
+   * 源类型（远程 type=3）二次剔除。只有全平台探测失败时，根链接才保留
+   * 少量后备，避免把整份失效清单推给客户端；完整源集合仍通过
+   * /config-full.json 提供。
    */
   async function buildStartupConfig(
     parsed: TVBoxConfig,
@@ -1215,140 +1286,52 @@ export function createApp(deps: AppDeps): Hono {
       return { ...site, quickSearch: originalQuickSearch.get(site.key) };
     });
 
-    const leanStartup = quota.startupMode !== 'full' && quota.leanStartup !== false;
-    const startupQuickLimit = quota.maxStartupQuickSearch ?? 0;
     const pins = mergeSourcePins(quota, authCode || {});
     const pinnedKeys = new Set([...pins.pinnedKeys, ...pins.categoryPinnedKeys]);
-    // type=3 的远程插件（含自有远程 JAR、继承全局远程 spider、相对 /jar/
-    // 路径与远程 JS API）会在客户端启动阶段触发下载/初始化；本地内联
-    // ext 或自有非远程 JAR 的功能插件不在此列。
-    const isRemotePluginUrl = (value: string): boolean => {
-      if (!value) return false;
-      const url = parseSpiderString(value).url;
-      return /^https?:\/\//i.test(url) || /\/jar\/[^/?#;]+/i.test(url);
+    const startupQualityOrder = new Map<string, number>();
+    const healthyKeys = new Set<string>();
+    for (const [index, entry] of (qualityPool?.entries || []).entries()) {
+      if (isServerVerifiedGrade(entry.grade) || entry.grade === 'untestable') healthyKeys.add(entry.key);
+      if (!startupQualityOrder.has(entry.key)) startupQualityOrder.set(entry.key, index);
+    }
+    // Category selection may have regrouped sites by source type. Restore the
+    // global quality-pool order so fallbacks follow the quality ranking too.
+    const byStartupQuality = (sites: TVBoxSite[]): TVBoxSite[] => {
+      if (startupQualityOrder.size === 0) return sites;
+      return sites.slice().sort((a, b) => {
+        const aOrder = startupQualityOrder.get(a.key);
+        const bOrder = startupQualityOrder.get(b.key);
+        if (aOrder === undefined && bOrder === undefined) return 0;
+        if (aOrder === undefined) return 1;
+        if (bOrder === undefined) return -1;
+        return aOrder - bOrder;
+      });
     };
-    const isRemoteJsApi = (value: string): boolean => {
-      if (!value) return false;
-      return /^https?:\/\//i.test(parseSpiderString(value).url);
-    };
-    const globalSpider = typeof parsed.spider === 'string' ? parsed.spider.trim() : '';
-    const globalSpiderRemote = isRemotePluginUrl(globalSpider);
-    const isRemoteType3Plugin = (site: TVBoxSite): boolean => {
-      if (site.type !== 3) return false;
-      const jar = typeof site.jar === 'string' ? site.jar.trim() : '';
-      const ext = typeof site.ext === 'string' ? site.ext.trim() : '';
-      const api = typeof site.api === 'string' ? site.api.trim() : '';
-      return isRemotePluginUrl(jar)
-        || isRemoteJsApi(ext)
-        || isRemoteJsApi(api)
-        || (!jar && globalSpiderRemote);
-    };
-
+    // 下发数量完全由分发阶段决定：设置具体数量就按质量顺序下发同样数量，
+    // 选择“全部”就下发全部合格源，不再叠加隐藏的数量上限，也不再按源类型
+    // 二次剔除（否则设置 60 会被悄悄下发成 20）。
+    //
+    // 这里不再按健康度二次裁剪：质量池已把已验证源排在前面，临时失败与
+    // 超时源排在最后，取多少由设置决定。唯一的例外是全平台探测失败
+    // （没有任何已验证或客户端可验证的源）时保留少量后备，避免一次探测
+    // 异常把整份失效清单推给客户端。
+    const qualityHealth = getQualityPoolHealth(qualityPool);
+    const poolUsable = !authCode
+      && (qualityHealth.state === 'fresh' || qualityHealth.state === 'stale')
+      && startupQualityOrder.size > 0;
     let startupSites = sitesWithOriginalQuickSearch;
-    if (!leanStartup) {
-      let keptQuick = 0;
-      startupSites = sitesWithOriginalQuickSearch.map((site) => {
-        if (site.searchable !== 1 || site.quickSearch === 0) return site;
-        if (startupQuickLimit > 0 && keptQuick >= startupQuickLimit) {
-          return { ...site, quickSearch: 0 };
-        }
-        keptQuick++;
-        return site;
-      });
-    } else {
-      const jarProbeOkKeys = new Set<string>();
-      const serverVerifiedKeys = new Set<string>();
-      const startupQualityOrder = new Map<string, number>();
-      for (const [index, entry] of (qualityPool?.entries || []).entries()) {
-        if (entry.jarProbeResult === 'ok') jarProbeOkKeys.add(entry.key);
-        if (isServerVerifiedGrade(entry.grade)) serverVerifiedKeys.add(entry.key);
-        if (!startupQualityOrder.has(entry.key)) startupQualityOrder.set(entry.key, index);
-      }
-      // Only the default root entry tightens its startup quality bar. Explicit
-      // auth policies and full config snapshots keep timeout/transient fallbacks,
-      // and an unavailable/expired pool keeps the old unfiltered behavior so a
-      // first boot cannot serve an empty config.
-      const qualityHealth = getQualityPoolHealth(qualityPool);
-      const rootStrictHealthy = !authCode
-        && (qualityHealth.state === 'fresh' || qualityHealth.state === 'stale')
-        && startupQualityOrder.size > 0;
-      // Category selection may have regrouped sites by source type. Restore the
-      // global quality-pool order before spending the startup budget.
-      const byStartupQuality = (sites: TVBoxSite[]): TVBoxSite[] => {
-        if (startupQualityOrder.size === 0) return sites;
-        return sites.slice().sort((a, b) => {
-          const aOrder = startupQualityOrder.get(a.key);
-          const bOrder = startupQualityOrder.get(b.key);
-          if (aOrder === undefined && bOrder === undefined) return 0;
-          if (aOrder === undefined) return 1;
-          if (bOrder === undefined) return -1;
-          return aOrder - bOrder;
-        });
-      };
-      const ordinaryQuickCandidates = byStartupQuality(
-        sitesWithOriginalQuickSearch.filter((site) => (
-          site.searchable === 1
-          && site.quickSearch !== 0
-          && !pinnedKeys.has(site.key)
-          && !(site.type === 3 && isRemoteType3Plugin(site))
-          && (!rootStrictHealthy || serverVerifiedKeys.has(site.key))
-        )),
-      );
-      const allowedOrdinaryQuickKeys = new Set(
-        (startupQuickLimit > 0
-          ? ordinaryQuickCandidates.slice(0, startupQuickLimit)
-          : ordinaryQuickCandidates
-        ).map((site) => site.key),
-      );
-      // 可搜索、原本参与快速搜索且依赖远程扩展的 type3 源，按“预检通过优先，
-      // 其余保持质量池顺序”竞争独立启动预算；置顶源不占预算且始终保留。
-      const remoteType3Candidates = byStartupQuality(
-        sitesWithOriginalQuickSearch.filter((site) => (
-          site.type === 3
-          && site.searchable === 1
-          && site.quickSearch !== 0
-          && isRemoteType3Plugin(site)
-          && !pinnedKeys.has(site.key)
-        )),
-      );
-      const rankedRemoteType3 = [
-        ...remoteType3Candidates.filter((site) => jarProbeOkKeys.has(site.key)),
-        ...remoteType3Candidates.filter((site) => !jarProbeOkKeys.has(site.key)),
-      ];
-      const allowedRemoteType3Keys = new Set(
-        rankedRemoteType3
-          .slice(0, Math.max(0, DEFAULT_STARTUP_REMOTE_TYPE3_LIMIT))
-          .map((site) => site.key),
-      );
-      startupSites = sitesWithOriginalQuickSearch.filter((site) => {
-        if (pinnedKeys.has(site.key)) return true;
-        if (site.type === 3 && isRemoteType3Plugin(site)) {
-          if (site.searchable !== 1 || site.quickSearch === 0) return false;
-          return allowedRemoteType3Keys.has(site.key);
-        }
-        if (site.searchable === 1) {
-          if (site.quickSearch === 0) return false;
-          return allowedOrdinaryQuickKeys.has(site.key);
-        }
-        return true;
-      });
-      if (rootStrictHealthy && startupSites.length === 0) {
-        const manualFallbackKeys = new Set((qualityPool?.entries || [])
-          .filter((entry) => isServerVerifiedGrade(entry.grade) || entry.grade === 'transient' || entry.grade === 'timeout')
-          .map((entry) => entry.key));
-        // A platform-wide probe failure must not erase the root config. Keep
-        // only a few ordinary fallbacks and avoid automatic quick searches.
-        startupSites = byStartupQuality(sitesWithOriginalQuickSearch.filter((site) => (
-          (site.type === 0 || site.type === 1)
-          && site.searchable === 1
-          && manualFallbackKeys.has(site.key)
-        ))).slice(0, 3).map((site) => ({ ...site, quickSearch: 0 }));
-      }
+    if (poolUsable && startupSites.length > 0
+      && !startupSites.some((site) => pinnedKeys.has(site.key) || healthyKeys.has(site.key))) {
+      // A platform-wide probe failure must not push the whole dead list to the
+      // client. Keep only a few ordinary fallbacks without quick searches.
+      startupSites = byStartupQuality(startupSites
+        .filter((site) => site.type === 0 || site.type === 1))
+        .slice(0, 3)
+        .map((site) => ({ ...site, quickSearch: 0 }));
     }
 
     parsed.sites = startupSites;
-    console.log('[startup] mode=' + (leanStartup ? 'lean' : 'full')
-      + ' sites-kept=' + parsed.sites.length
+    console.log('[startup] sites-kept=' + parsed.sites.length
       + ' quick-kept=' + parsed.sites.filter((site) => site.searchable === 1 && site.quickSearch !== 0).length
       + ' type3-kept=' + parsed.sites.filter((site) => site.type === 3).length);
 
@@ -2724,15 +2707,16 @@ export function createApp(deps: AppDeps): Hono {
       const raw = await storage.get(KV_MACCMS_SOURCES);
       const sources: MacCMSSourceEntry[] = raw ? JSON.parse(raw) : [];
       const source = sources.find((s) => s.key === key);
+      const sourceApi = source?.api || decodeStatelessMacCMSKey(key);
 
-      if (!source) {
+      if (!sourceApi) {
         return c.json({ error: 'Unknown MacCMS source' }, 404);
       }
 
       // 搜索请求：客户端以 wd 传关键词，需要按关键词过滤，避免逐字模糊匹配的噪声。
       const keyword = (c.req.query('wd') || '').trim();
       const isSearch = keyword.length > 0;
-      const targetUrl = new URL(normalizeMacCMSUpstream(source.api));
+      const targetUrl = new URL(normalizeMacCMSUpstream(sourceApi));
       const reqUrl = new URL(c.req.url);
       reqUrl.searchParams.forEach((v, k) => targetUrl.searchParams.set(k, v));
 

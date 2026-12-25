@@ -190,6 +190,21 @@ function localServiceUrl(value) {
   }
 }
 
+// GitHub Pages cannot serve the dynamic relevance proxy. Restore the encoded
+// public MacCMS outlet while keeping the local service's filtered search route.
+function restoreStaticMacCMSApi(site) {
+  const local = localServiceUrl(site.api);
+  const match = local?.pathname.match(/^\/api\/__maccms_([A-Za-z0-9_-]+)$/);
+  if (!match) return site;
+  const upstream = new URL(Buffer.from(match[1], 'base64url').toString('utf8'));
+  if (!['http:', 'https:'].includes(upstream.protocol)
+    || !/\/provide\/vod(?:\/|$)/i.test(upstream.pathname)) {
+    throw new Error('Invalid stateless MacCMS upstream for ' + site.key);
+  }
+  upstream.pathname = upstream.pathname.replace(/at\/xml(?=[/]|$)/i, 'at/json');
+  return { ...site, type: 1, api: upstream.href };
+}
+
 function extractLocalLiveKey(url) {
   const parsed = localServiceUrl(url);
   if (!parsed) return null;
@@ -398,7 +413,7 @@ async function main() {
       continue;
     }
 
-    const next = { ...site };
+    const next = restoreStaticMacCMSApi({ ...site });
     if (next.jar) next.jar = rewriteLocalJarReferences(next.jar, jarUrlByKey);
     if (localServerPattern.test(JSON.stringify(next))) {
       removedForLocalUrl += 1;

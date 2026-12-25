@@ -305,9 +305,11 @@ async function readSites(response) {
     const sites = await readSites(await app.request('https://box.example/'));
     assert(sites.length >= 2, 'root link should receive enabled startup sites when requireAuth is false');
     const keys = sites.map((site) => site.key);
-    assert(!keys.includes('source-client-fallback'), 'root link must not proactively send unpinned remote type3 fallback sources');
+    assert(keys.includes('source-client-fallback'),
+      'root link must send every usable source, including client-verified type3 sources');
     assert(keys.includes('source-plugin'), 'root link must keep non-searchable local plugins');
-    assert(!keys.includes('source-timeout'), 'default root link must not spend startup budget on an unverified timeout source');
+    assert(keys.includes('source-timeout'),
+      'root link must not hide pool sources: timeout entries stay in the quality-ranked delivery');
     assert(keys.indexOf('source-excellent') < keys.indexOf('source-good'), 'root link must preserve the quality-pool order');
     const fullKeys = (await readSites(await app.request('https://box.example/config-full.json'))).map((site) => site.key);
     assert(fullKeys.includes('source-timeout'), '/config-full.json must retain timeout sources as fallback candidates');
@@ -351,8 +353,10 @@ async function readSites(response) {
       quota: { startupMode: 'lean', leanStartup: true, maxStartupQuickSearch: 20, quotaSchemaVersion: 10 },
     });
     const sparseRoot = await readSites(await sparseApp.request('https://box.example/'));
-    assert(sparseRoot.map((site) => site.key).join(',') === 'sparse-healthy',
-      'healthy root sources below the startup budget must stay below budget instead of backfilling timeout entries');
+    assert(sparseRoot.map((site) => site.key).sort().join(',')
+      === 'sparse-healthy,sparse-timeout-0,sparse-timeout-1,sparse-timeout-2',
+      'All must deliver every usable pool source, with timeout entries ranked last; got '
+        + sparseRoot.map((site) => site.key).join(','));
     const sparseFull = await readSites(await sparseApp.request('https://box.example/config-full.json'));
     assert(sparseFull.filter((site) => site.key.startsWith('sparse-timeout-')).length === 3,
       '/config-full.json must preserve all timeout fallbacks when the healthy pool is sparse');
@@ -393,8 +397,9 @@ async function readSites(response) {
         : entry) },
     });
     const recoveredRoot = await readSites(await recovered.app.request('https://box.example/'));
-    assert(recoveredRoot.length === 3 && recoveredRoot[0].key === 'temporary-0' && recoveredRoot[0].quickSearch === 0,
-      'verified manual sources must replace failed fallbacks without overriding an explicit quick-search opt-out');
+    assert(recoveredRoot.length === 6 && recoveredRoot[0].key === 'temporary-0' && recoveredRoot[0].quickSearch === 0,
+      'verified manual sources must lead the quality order without overriding an explicit quick-search opt-out: '
+        + JSON.stringify(recoveredRoot.map((site) => site.key)));
 
     const blocked = makeApp({
       mergedConfig: { sites: fallbackSites.slice(1), lives: [] },
@@ -1598,35 +1603,26 @@ async function readSites(response) {
     const keptRemoteType3 = leanSites
       .filter((site) => site.key.startsWith('lean-type3-'))
       .map((site) => site.key);
-    assert(keptRemoteType3.length === 0,
-      'lean startup must not proactively send unpinned remote type3 sources; got ' + keptRemoteType3.join(','));
-    assert(!leanKeys.has('lean-type3-00') && !leanKeys.has('lean-type3-20') && !leanKeys.has('lean-type3-21'),
-      'lean startup must drop remote type3 sources even when their JAR probe passed');
-    assert(leanKeys.has('lean-pinned-type3'), 'lean startup must keep pinned type3 sources');
-    assert(!leanKeys.has('lean-nonquick-type3'), 'lean startup must remove unpinned non-quick type3 sources');
-    assert(leanKeys.has('lean-local-plugin'), 'lean startup must keep non-searchable local functional plugins');
-    assert(!leanKeys.has('lean-remote-plugin'), 'lean startup must remove non-searchable remote JAR plugins');
+    assert(keptRemoteType3.length === quickType3Sites.length,
+      'All must deliver every searchable remote type3 source without a hidden plugin cap; got ' + keptRemoteType3.length);
+    assert(leanKeys.has('lean-pinned-type3'), 'All must keep pinned sources');
+    assert(leanKeys.has('lean-nonquick-type3'), 'All must not drop sources just because quickSearch is off');
+    assert(leanKeys.has('lean-local-plugin'), 'All must keep local functional plugins');
     const keptLeanQuick = leanSites
       .filter((site) => site.key.startsWith('lean-json-quick-'))
       .map((site) => site.key);
-    assert(keptLeanQuick.length === 20,
-      'lean startup must keep only the top 20 non-type3 quick sources; got ' + keptLeanQuick.length);
-    assert(keptLeanQuick.join(',') === verifiedQuickSites.slice(0, 20).map((site) => site.key).join(','),
-      'lean startup must preserve quality ordering inside the quick-source budget');
-    assert(!leanKeys.has('lean-json-quick-20') && !leanKeys.has('lean-json-quick-21'),
-      'lean startup must remove non-type3 quick sources beyond the startup budget');
-    assert(leanSites.filter((site) => site.key.startsWith('lean-json-quick-') && site.quickSearch !== 0).length === 20,
-      'remote type3 plugins must not consume the non-type3 quick-search budget');
-    assert(leanSites.some((site) => site.type === 3), 'lean startup must retain type3 sites within policy');
+    assert(keptLeanQuick.length === verifiedQuickSites.length,
+      'All must deliver every quick source without a hidden 20-source cap; got ' + keptLeanQuick.length);
+    assert(keptLeanQuick.join(',') === verifiedQuickSites.map((site) => site.key).join(','),
+      'delivered quick sources must keep the quality-pool order');
+    assert(leanSites.some((site) => site.type === 3), 'All must retain type3 sites');
     const leanFullSites = await readSites(await lean.app.request('https://box.example/config-full.json'));
     assert(leanFullSites.some((site) => site.key === 'lean-json-quick-20')
       && leanFullSites.some((site) => site.key === 'lean-json-quick-21'),
-      '/config-full.json must retain ordinary quick sources outside the startup budget');
+      '/config-full.json must keep the full quick-source set');
     const leanAuthSites = await readSites(await lean.app.request('https://box.example/auth/code-a/'));
-    assert(!leanAuthSites.some((site) => site.key === 'lean-type3-22'),
-      'authenticated root config must apply the same lean type3 trimming');
-    assert(!leanAuthSites.some((site) => site.key === 'lean-type3-05'),
-      'authenticated root config must not proactively send unpinned remote type3 sources');
+    assert(leanAuthSites.some((site) => site.key === 'lean-type3-22'),
+      'auth codes must deliver every source their own policy allows, without a hidden type3 cap');
 
     const snapshotRecovery = makeApp({
       mergedConfig: { sites: [quickType3Sites[0]], spider: leanConfig.spider },
@@ -1635,15 +1631,42 @@ async function readSites(response) {
       quota: leanQuota,
     });
     const recoveredSites = await readSites(await snapshotRecovery.app.request('https://box.example/'));
-    assert(!recoveredSites.some((site) => site.key === 'lean-type3-05'),
-      'lean startup must omit unpinned remote type3 sources after snapshot recovery');
-    assert(!recoveredSites.some((site) => site.key === 'lean-type3-00'),
-      'lean startup must apply the same remote type3 policy after snapshot recovery');
-    assert(!recoveredSites.some((site) => site.key === 'lean-type3-33'),
-      'full snapshot must not re-expand root config after lean trimming');
+    assert(recoveredSites.some((site) => site.key === 'lean-type3-33'),
+      'root config must rebuild the full set from the stored full snapshot without extra trimming');
     const fullSites = await readSites(await snapshotRecovery.app.request('https://box.example/config-full.json'));
     assert(fullSites.some((site) => site.key === 'lean-type3-33'),
-      '/config-full.json must preserve searchable type3 sources outside the startup budget');
+      '/config-full.json must preserve every searchable type3 source');
+
+    // 显式设置的下发数量是硬契约：根启动配置必须正好下发同样数量，并按质量
+    // 顺序取源，不能被轻量启动的 20 条上限或远程 type3 剔除二次裁剪。
+    const explicitCount = makeApp({
+      mergedConfig: leanConfig,
+      mergedConfigFull: leanConfig,
+      qualityPool: leanQualityPool,
+      quota: { ...leanQuota, maxSites: 40, maxStartupQuickSearch: 20 },
+    });
+    const explicitSites = await readSites(await explicitCount.app.request('https://box.example/'));
+    assert(explicitSites.length === 40,
+      'explicit root source count must deliver exactly that many sites; got ' + explicitSites.length);
+    assert(explicitSites.filter((site) => site.key.startsWith('lean-type3-')).length > 0,
+      'explicit root source count must keep remote type3 sources inside the configured budget');
+    const explicitQuickKeys = explicitSites
+      .filter((site) => site.key.startsWith('lean-json-quick-'))
+      .map((site) => site.key);
+    assert(explicitQuickKeys.join(',') === verifiedQuickSites.map((site) => site.key).join(','),
+      'explicit root source count must keep quick sources in quality order; got ' + explicitQuickKeys.join(','));
+    assert(explicitSites.some((site) => site.key === 'lean-pinned-type3'),
+      'explicit root source count must keep pinned sources');
+
+    const explicitSmall = makeApp({
+      mergedConfig: leanConfig,
+      mergedConfigFull: leanConfig,
+      qualityPool: leanQualityPool,
+      quota: { ...leanQuota, maxSites: 5, maxStartupQuickSearch: 20 },
+    });
+    const explicitSmallSites = await readSites(await explicitSmall.app.request('https://box.example/'));
+    assert(explicitSmallSites.length === 5,
+      'explicit root source count must not be reduced below the configured count; got ' + explicitSmallSites.length);
 
     const fullStartup = makeApp({
       mergedConfig: leanConfig,
@@ -1764,28 +1787,24 @@ async function readSites(response) {
     const keptSharedQuick = sharedSites
       .filter((site) => site.key.startsWith('shared-quick-'))
       .map((site) => site.key);
-    assert(keptSharedQuick.length === 0,
-      'sites inheriting a remote global spider must not be proactively sent in lean startup; got ' + keptSharedQuick.join(','));
-    assert(!sharedKeys.has('shared-nonquick'), 'lean startup must drop unpinned non-quick sites that inherit a remote global spider');
-    assert(!sharedKeys.has('shared-plugin'), 'lean startup must drop non-searchable sites that inherit a remote global spider');
+    assert(keptSharedQuick.length === sharedQuickSites.length,
+      'All must deliver every site, including those inheriting a remote global spider; got ' + keptSharedQuick.join(','));
+    assert(sharedKeys.has('shared-nonquick'), 'All must keep quickSearch-off sites that inherit a remote global spider');
     assert(sharedKeys.has('shared-pinned'), 'pinned sites inheriting a remote global spider must be kept');
     const sharedOrdinary = sharedSites.filter((site) => site.key.startsWith('shared-json-quick-'));
-    assert(sharedOrdinary.length === startupQuickLimit,
-      'lean startup must cap ordinary quick-search sources at the shared budget');
-    assert(sharedOrdinary.filter((site) => site.quickSearch === 1).length === startupQuickLimit,
-      'inherited-spider type3 sources must not consume the ordinary quick-search budget');
-    assert(!sharedKeys.has('shared-json-quick-' + startupQuickLimit)
-      && !sharedKeys.has('shared-json-quick-' + (startupQuickLimit + 1)),
-      'lean startup must omit ordinary quick sources beyond the shared budget; kept '
+    assert(sharedOrdinary.length === ordinaryQuickSites.length,
+      'All must deliver every ordinary quick source without a hidden cap; got '
         + sharedOrdinary.map((site) => site.key).join(','));
+    assert(sharedOrdinary.every((site) => site.quickSearch === 1),
+      'All must keep the quick-search marker for every ordinary quick source');
     assert(sharedRoot.spider === sharedSpider,
       'a config with retained inherited-spider type3 sources must keep the global spider');
     const sharedFull = await readConfig(await sharedApp.app.request('https://box.example/config-full.json'));
     assert(sharedFull.sites.some((site) => site.key === 'shared-nonquick')
       && sharedFull.sites.some((site) => site.key === 'shared-plugin'),
       '/config-full.json must still expose the complete inherited-spider source set');
-    assert(sharedFull.sites.some((site) => site.key === 'shared-json-quick-' + startupQuickLimit),
-      '/config-full.json must still expose ordinary quick sources beyond the startup budget');
+    assert(sharedFull.sites.length === sharedConfig.sites.length,
+      '/config-full.json must expose the complete source set');
   }
 
   {
@@ -1812,8 +1831,8 @@ async function readSites(response) {
     const sites = await readSites(await app.request('https://box.example/auth/expired-pool/'));
     const searchable = sites.filter((site) => site.searchable === 1);
     assert(searchable.length >= 3, 'expired quality pool must keep the complete deduplicated searchable fallback');
-    assert(!searchable.some((site) => site.key === 'source-client-fallback'),
-      'lean startup must omit remote type3 fallback while the expired quality pool recovers');
+    assert(searchable.some((site) => site.key === 'source-client-fallback'),
+      'expired pool recovery must not drop client-executed JAR sources from the root config');
     const fullSites = await readSites(await app.request('https://box.example/auth/expired-pool/config-full.json'));
     assert(fullSites.some((site) => site.key === 'source-client-fallback'),
       'expired quality pool fallback must retain client-executed JAR sources in the full config');
@@ -2390,6 +2409,109 @@ async function readSites(response) {
       global.fetch = originalFetch;
     }
 
+    {
+      // 下发时把标准 MacCMS 直连源改成无状态代理；代理 key 不写 KV，
+      // 搜索仍由客户端提供 wd，服务端只负责去掉无关标题。
+      const originalFetch3 = global.fetch;
+      const requested = [];
+      const fuzzyList = [
+        { vod_id: 1, vod_name: '庆余年第二季' },
+        { vod_id: 2, vod_name: '庆余年，第一季' },
+        { vod_id: 3, vod_name: '宝庆码头第一季' },
+        { vod_id: 4, vod_name: '武松斗杀西门庆' },
+      ];
+      global.fetch = async (url) => {
+        requested.push(String(url));
+        return new Response(
+          JSON.stringify({ code: 1, page: 1, pagecount: 4, limit: 20, total: fuzzyList.length, list: fuzzyList }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      };
+      try {
+        const { app } = makeApp({
+          mergedConfig: {
+            sites: [
+              { key: 'direct-json', name: '直连 JSON', type: 1, api: 'https://up.example/api.php/provide/vod/?ac=list', searchable: 1 },
+              { key: 'direct-xml', name: '直连 XML', type: 0, api: 'https://up.example/api.php/provide/vod/at/xml/', searchable: 1 },
+              { key: 'direct-plugin', name: '插件', type: 3, api: 'csp_Plugin', searchable: 1 },
+              { key: 'already-proxied', name: '已代理', type: 1, api: '{{BASE_URL}}/api/custom', searchable: 1 },
+            ],
+          },
+          qualityPool: null,
+        });
+        const sites = await readSites(await app.request('https://box.example/config-full.json'));
+        const jsonSite = sites.find((site) => site.key === 'direct-json');
+        const xmlSite = sites.find((site) => site.key === 'direct-xml');
+        const pluginSite = sites.find((site) => site.key === 'direct-plugin');
+        const proxiedSite = sites.find((site) => site.key === 'already-proxied');
+        assert(jsonSite && jsonSite.api.startsWith('https://box.example/api/__maccms_'),
+          'standard JSON MacCMS source must be delivered through the local proxy: ' + JSON.stringify(jsonSite));
+        assert(xmlSite && xmlSite.type === 1 && xmlSite.api.startsWith('https://box.example/api/__maccms_'),
+          'standard XML MacCMS source must be delivered as a JSON proxy: ' + JSON.stringify(xmlSite));
+        assert(pluginSite && pluginSite.api === 'csp_Plugin', 'type 3 plugins must not be proxied');
+        assert(proxiedSite && proxiedSite.api === 'https://box.example/api/custom',
+          'already proxied MacCMS sources must not be wrapped twice');
+
+        const jsonPath = new URL(jsonSite.api).pathname;
+        const searchResponse = await app.request('https://box.example' + jsonPath
+          + '?ac=detail&wd=' + encodeURIComponent('庆余年 第一季'));
+        assert(searchResponse.status === 200, 'stateless MacCMS proxy search should return 200');
+        const searchBody = await searchResponse.json();
+        assert(searchBody.list.length === 1 && searchBody.list[0].vod_name === '庆余年，第一季',
+          'stateless proxy search must drop unrelated titles: ' + JSON.stringify(searchBody.list));
+        assert(requested.length === 1 && requested[0].includes('/api.php/provide/vod/')
+          && requested[0].includes('wd=%E5%BA%86%E4%BD%99%E5%B9%B4+%E7%AC%AC%E4%B8%80%E5%AD%A3'),
+          'stateless proxy must forward the client search keyword: ' + requested[0]);
+
+        requested.length = 0;
+        const catalogResponse = await app.request('https://box.example' + jsonPath + '?ac=list');
+        const catalogBody = await catalogResponse.json();
+        assert(catalogBody.list.length === fuzzyList.length,
+          'catalog requests without wd must not be filtered: ' + JSON.stringify(catalogBody));
+
+        const xmlPath = new URL(xmlSite.api).pathname;
+        requested.length = 0;
+        const xmlSearchResponse = await app.request('https://box.example' + xmlPath
+          + '?ac=detail&wd=' + encodeURIComponent('庆余年 第一季'));
+        assert(xmlSearchResponse.status === 200, 'XML MacCMS proxy search should return 200');
+        assert(requested.length === 1 && requested[0].includes('at/json') && !requested[0].includes('at/xml'),
+          'XML MacCMS proxy must request the JSON outlet: ' + requested[0]);
+      } finally {
+        global.fetch = originalFetch3;
+      }
+    }
+
+    {
+      // 上游常把副标题写成营销话术（如“如懿传”标“甄嬛传续集”），
+      // 副标题命中只有在标题本身与关键词共享连续片段时才认可。
+      const originalFetch4 = global.fetch;
+      const marketingList = [
+        { vod_id: 1, vod_name: '后宫·甄嬛传', vod_sub: '甄嬛传' },
+        { vod_id: 2, vod_name: '甄嬛爱不停', vod_sub: '甄嬛爱不停——甄嬛传小主节晚会' },
+        { vod_id: 3, vod_name: '如懿传', vod_sub: '后宫·如懿传 / 甄嬛传续集' },
+        { vod_id: 4, vod_name: '焕新环游传', vod_sub: '《甄嬛传》团综' },
+      ];
+      global.fetch = async () => new Response(
+        JSON.stringify({ code: 1, page: 1, pagecount: 1, limit: 20, total: marketingList.length, list: marketingList }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+      try {
+        const seeded = makeApp();
+        seeded.storage.data.set('maccms_sources', JSON.stringify([
+          { key: 'zhenxuan', name: '甄嬛源', api: 'https://up.example/api.php/provide/vod/at/json/' },
+        ]));
+        const res = await seeded.app.request('https://box.example/api/zhenxuan?ac=detail&wd=' + encodeURIComponent('甄嬛传'));
+        const body = await res.json();
+        const names = body.list.map((item) => item.vod_name);
+        assert(names.length === 2
+          && names.includes('后宫·甄嬛传')
+          && names.includes('甄嬛爱不停'),
+          'search must ignore marketing subtitles that only borrow the keyword: ' + JSON.stringify(names));
+      } finally {
+        global.fetch = originalFetch4;
+      }
+    }
+
     const originalFetch2 = global.fetch;
     global.fetch = async () => new Response('暂不支持搜索', { status: 200, headers: { 'Content-Type': 'text/plain' } });
     try {
@@ -2423,8 +2545,8 @@ async function readSites(response) {
 
     const b = await readSites(await app.request('https://box.example/auth/code-b/'));
     assert(b.some((site) => site.key === 'source-plugin'), 'code-b should retain non-searchable type 3 plugins');
-    assert(!b.some((site) => site.key === 'source-client-fallback'),
-      'code-b lean startup should omit unpinned remote type3 sources');
+    assert(b.some((site) => site.key === 'source-client-fallback'),
+      'code-b must deliver every source its own policy selects, without a hidden type3 filter');
     const bFull = await readSites(await app.request('https://box.example/auth/code-b/config-full.json'));
     assert(bFull.some((site) => site.key === 'source-client-fallback'),
       'code-b full config should retain searchable client-runtime sources');
@@ -2488,8 +2610,9 @@ async function readSites(response) {
     const allDefaultFallbacks = defaultSites.filter((site) => site.key === 'source-client-fallback' || site.key.startsWith('source-extra-fallback-'));
     const fullConfigSites = await readSites(await defaultApp.request('https://box.example/config-full.json'));
     const fullConfigFallbacks = fullConfigSites.filter((site) => site.key === 'source-client-fallback' || site.key.startsWith('source-extra-fallback-'));
-    assert(allDefaultFallbacks.length === 0,
-      'default root must not proactively send unpinned remote type3 sources: ' + allDefaultFallbacks.map((site) => site.key).join(','));
+    assert(allDefaultFallbacks.length === 7,
+      'default root must deliver every client-verified type3 source without an implicit cap: '
+        + allDefaultFallbacks.map((site) => site.key).join(','));
     assert(fullConfigFallbacks.length === 7,
       '/config-full.json must retain every untestable searchable JAR without an implicit cap: ' + fullConfigFallbacks.map((site) => site.key).join(','));
     assert(defaultSites.some((site) => site.key === 'source-excellent'),
@@ -2561,7 +2684,7 @@ async function readSites(response) {
     const { app } = makeApp({ distribution: searchModeDistribution });
     const searchable = await readSites(await app.request('https://box.example/auth/search-only/'));
     const keys = searchable.map((site) => site.key).sort().join(',');
-    assert(keys === 'source-custom-type,source-excellent,source-good,source-timeout,source-xml-good', 'lean search mode should include every eligible ordinary searchable site, including recoverable timeout fallbacks, while omitting remote type3 sources; got ' + keys);
+    assert(keys === 'source-client-fallback,source-custom-type,source-excellent,source-good,source-timeout,source-xml-good', 'search mode must include every eligible searchable site, including client-verified and timeout fallbacks, with no hidden type3 filter; got ' + keys);
     const searchableFull = await readSites(await app.request('https://box.example/auth/search-only/config-full.json'));
     assert(searchableFull.some((site) => site.key === 'source-client-fallback'),
       'full search mode must retain searchable client-runtime sources');
